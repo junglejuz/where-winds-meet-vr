@@ -1,0 +1,265 @@
+#include <atomic>
+#include <algorithm>
+#include <intrin.h>
+#include <cmath>
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <string>
+#include "wwm_camera.h"
+#include "MinHook.h"
+#include "hook_util.h"
+#include "config.h"
+#include "log.h"
+#include "config.h"
+
+#include "safe_mem.h"
+#include "render_res.h"
+namespace so6vr {
+int g_matchAspect = 1;   // config MatchWindowAspect
+HWND g_gameWnd = nullptr; // the window of the game's swapchain (d3d_hooks.cpp)
+bool HeadPeekPositions(const float* in, float g[3], float h[3]);
+extern int g_posDiag;
+extern float g_lastGameM[12], g_lastHeadM[12];
+int g_cameraLog = 0;   // config CameraLog: 1 = log camera calls (first few + periodic summary)
+
+bool HeadApplyTransform(const float* in, float* out);
+bool HeadApplyProjection(float& l, float& r, float& d, float& u);
+bool HeadTitleNow();
+
+std::atomic<float> g_gameVFovDeg{0.0f};   // the game's own vertical field of view for the main camera, degrees
+float GameVFovDeg() { return g_gameVFovDeg.load(std::memory_order_relaxed); }
+int g_mirrorProjCam = 0;    // config MirrorProjectionCamera: also give the projection camera object the head view (test)
+int g_camPosField = 1;      // config CameraPositionField: write the head-tracked position into the camera object
+float g_cullMargin = 1.0f;   // must stay 1: the engine builds the foliage batches' CURRENT screen matrix from this camera's projection (test 129)   // config CullFovMargin (0 = off)
+namespace {
+constexpr uintptr_t kSetTransform = 0xa845d0, kBuildProj = 0xa85f50, kVtPerspective = 0x5609878;
+const uint8_t kSigSetTransform[16] = {0x48,0x8b,0xc4,0x48,0x81,0xec,0xf8,0x00,0x00,0x00,0xc5,0xfc,0x10,0x02,0xc5,0xfc};
+const uint8_t kSigBuildProj[16]    = {0x48,0x8b,0xc4,0x53,0x48,0x81,0xec,0xc0,0x00,0x00,0x00,0xc5,0xfa,0x10,0x84,0x24};
+
+using PFN_SetTransform = void(__fastcall*)(void* cam, const float* m);
+using PFN_BuildProj = void(__fastcall*)(void* cam, int w, int h, float l, float r, float d, float u, float n, float f);
+PFN_SetTransform o_SetTransform = nullptr;
+PFN_BuildProj o_BuildProj = nullptr;
+uintptr_t g_base = 0;
+uint64_t s_cullSets = 0;
+
+struct CamStat { uint64_t sets = 0, projs = 0; int w = 0, h = 0; float ang[4] = {}; float nf[2] = {}; float m[12] = {}; uintptr_t vt = 0; };
+std::mutex g_m;
+std::unordered_map<uintptr_t, CamStat> g_cams;
+uintptr_t g_main = 0;
+int g_logged = 0;
+
+// main cameras: the one with the most SetTransform calls / the most full-size BuildProjection calls
+uintptr_t g_mainT = 0, g_mainP = 0;
+// The game's lighting rebuilds positions from depth with "horizontal tangent = vertical tangent * width / height"
+// (CameraInfo.w = vertical FOV, ScreenInfo = size): it assumes square pixels, so the picture must have the
+// headset frustum's shape (tests 114-116). render_res.cpp sees to that, for the window and for the render size.
+struct PProj { int w = 0, h = 0; float a[4] = {}; float n = 0, f = 0; bool ok = false; } g_pProj;   // what the projection camera last got
+uint64_t g_cntT = 0, g_cntP = 0;
+std::unordered_map<uintptr_t, uint64_t> g_nT, g_nP;
+std::mutex g_selM;
+int g_renderW = 0, g_renderH = 0;
+
+void __fastcall hk_SetTransform(void* cam, const float* m) {
+    uintptr_t c = (uintptr_t)cam;
+    {
+        std::lock_guard<std::mutex> lk(g_selM);
+        // the main camera renders at the composite size (viewport +0xe8/+0xec); probes/reflections are smaller
+        int vp[2] = {0, 0}; memcpy(vp, (const uint8_t*)cam + 0xe8, 8);
+        if (vp[0] >= 480 && vp[1] >= 270 && vp[0] != vp[1] && (!g_renderW || (vp[0] == g_renderW && vp[1] == g_renderH) || (vp[0] >= 1280 && vp[1] >= 720))) {
+            // The main camera stays the main camera for as long as the game keeps setting it. (Until 0.10.21 the camera
+            // with the most calls since the start won: the character creator's portrait camera, set every frame
+            // beside the world's, would have taken over after as many frames as the game had run before - and the
+            // world's camera would have needed as long again to get head tracking back.)
+            static uint64_t sinceMain = 0;
+            uint64_t n = ++g_nT[c];
+            if (c == g_mainT) { g_cntT = n; sinceMain = 0; }
+            else if (!g_mainT ? n > 30 : (++sinceMain > 120 && n > 30)) { g_mainT = c; g_cntT = n; sinceMain = 0; g_nT.clear(); LOGI("camera: main transform camera %p (viewport %dx%d)", cam, vp[0], vp[1]); }
+        }
+    }
+    if (g_cameraLog) {
+        std::lock_guard<std::mutex> lk(g_m);
+        CamStat& s = g_cams[c];
+        s.sets++; memcpy(s.m, m, 48); s.vt = *(uintptr_t*)cam;
+        if (g_logged < 12) { g_logged++;
+            LOGI("cam SetTransform %p (vt rva %llx): [%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]", cam, (unsigned long long)(s.vt - g_base),
+                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]); }
+    }
+    if (c == g_mainT && g_posDiag) {   // diagnostic: the sequence of calls on the main camera (position, caller, thread)
+        static uint64_t ncall = 0; ++ncall;
+        if (ncall >= 4000 && ncall < 4040) {
+            float px = -(m[0] * m[9] + m[1] * m[10] + m[2] * m[11]), py = -(m[3] * m[9] + m[4] * m[10] + m[5] * m[11]), pz = -(m[6] * m[9] + m[7] * m[10] + m[8] * m[11]);
+            LOGI("posdiag: SetTransform call %llu thread %lu caller wwm.exe+%llx position (%.3f %.3f %.3f) t (%.3f %.3f %.3f) tick %llu", (unsigned long long)ncall, GetCurrentThreadId(),
+                 (unsigned long long)((uintptr_t)_ReturnAddress() - g_base), px, py, pz, m[9], m[10], m[11], (unsigned long long)GetTickCount64());
+        }
+    }
+    if (c == g_mainT && HeadTrackedMode()) {
+        float out[12];
+        // diagnostic (StereoPosDiag): which fields of the two camera objects still hold the game's position from the
+        // last frame (state after everything the game did with them), and which the head-tracked one
+        { static float lastG[3], lastH[3]; static bool have = false; static int nlog = 0; static uint64_t nf = 0;
+          if (g_posDiag && have && (++nf % 120 == 100) && nlog < 12) {
+              float dx = lastH[0] - lastG[0], dy = lastH[1] - lastG[1], dz = lastH[2] - lastG[2];
+              if (dx * dx + dy * dy + dz * dz > 0.0025f) {
+                  nlog++;
+                  for (int which = 0; which < 2; ++which) {
+                      uintptr_t obj = which ? g_mainP : g_mainT; if (!obj) continue;
+                      float buf[0x900 / 4]; if (!SafeRead(buf, (void*)obj, sizeof(buf))) continue;
+                      std::string sg, sh; char t[32];
+                      for (size_t j = 0; j + 3 <= sizeof(buf) / 4; ++j) {
+                          if (fabsf(buf[j] - lastG[0]) < 0.01f && fabsf(buf[j + 1] - lastG[1]) < 0.01f && fabsf(buf[j + 2] - lastG[2]) < 0.01f) { snprintf(t, sizeof(t), " +0x%zx", j * 4); sg += t; }
+                          if (fabsf(buf[j] - lastH[0]) < 0.01f && fabsf(buf[j + 1] - lastH[1]) < 0.01f && fabsf(buf[j + 2] - lastH[2]) < 0.01f) { snprintf(t, sizeof(t), " +0x%zx", j * 4); sh += t; }
+                          // column layout: x at j, y at j+4, z at j+8 (3x4 matrix, translation in the last column)
+                          if (j + 9 <= sizeof(buf) / 4) {
+                              if (fabsf(buf[j] - lastG[0]) < 0.01f && fabsf(buf[j + 4] - lastG[1]) < 0.01f && fabsf(buf[j + 8] - lastG[2]) < 0.01f) { snprintf(t, sizeof(t), " col+0x%zx", j * 4); sg += t; }
+                              if (fabsf(buf[j] - lastH[0]) < 0.01f && fabsf(buf[j + 4] - lastH[1]) < 0.01f && fabsf(buf[j + 8] - lastH[2]) < 0.01f) { snprintf(t, sizeof(t), " col+0x%zx", j * 4); sh += t; }
+                          }
+                      }
+                      if (sg.size() > 300) sg.resize(300); if (sh.size() > 300) sh.resize(300);
+                      LOGI("posdiag: %s camera %p: GAME position (%.3f %.3f %.3f) head position (%.3f %.3f %.3f); game at [%s ], head at [%s ]", which ? "projection" : "transform", (void*)obj,
+                           lastG[0], lastG[1], lastG[2], lastH[0], lastH[1], lastH[2], sg.c_str(), sh.c_str());
+                  }
+              }
+          }
+          float tmp[12];
+          if (g_posDiag && HeadPeekPositions(m, lastG, lastH)) have = true; (void)tmp;
+        }
+        if (HeadApplyTransform(m, out)) {
+            o_SetTransform(cam, out);
+            memcpy(g_lastGameM, m, 48); memcpy(g_lastHeadM, out, 48);
+            // The caller (wwm.exe+0xa8bdc0: SetViewAndPosition(cam, view, pos)) stores the camera's world POSITION
+            // separately at cam+0x70 (3 floats) before it calls this function, and the renderer builds its camera
+            // position constant AND every per-object World*ViewProj from that field, not from the view matrix.
+            // Left alone, most of the scene (terrain, buildings, the player) ignored head translation and the eye
+            // offset of the game's own pass: "the ground moves with the headset" (ground-truth test 095).
+            if (g_camPosField) {
+                float gp[3], hp[3];
+                if (HeadPeekPositions(m, gp, hp)) memcpy((uint8_t*)cam + 0x70, hp, 12);
+            }
+            // The other camera object (the one that gets BuildProjection every frame): what view does IT hold?
+            if (g_mainP && g_mainP != c) {
+                static uint64_t n = 0; static int logs = 0;
+                float pv[12], pp[3];
+                if ((++n % 300 == 200) && logs < 8 && SafeRead(pv, (void*)(g_mainP + 0x10), 48) && SafeRead(pp, (void*)(g_mainP + 0x70), 12)) {
+                    float dg = 0, dh = 0; for (int i = 0; i < 12; ++i) { dg = std::max(dg, fabsf(pv[i] - m[i])); dh = std::max(dh, fabsf(pv[i] - out[i])); }
+                    logs++;
+                    LOGI("camera: projection camera view vs transform camera: max diff to GAME matrix %.4f, to HEAD matrix %.4f; its position field (%.3f %.3f %.3f); view row0 (%.3f %.3f %.3f) t (%.2f %.2f %.2f)",
+                         dg, dh, pp[0], pp[1], pp[2], pv[0], pv[1], pv[2], pv[9], pv[10], pv[11]);
+                }
+                if (g_mirrorProjCam) {
+                    o_SetTransform((void*)g_mainP, out);
+                    float gp[3], hp[3];
+                    if (g_camPosField && HeadPeekPositions(m, gp, hp)) memcpy((uint8_t*)g_mainP + 0x70, hp, 12);
+                }
+            }
+            // This camera keeps the GAME's frustum (BuildProjection goes to another camera object every frame) and
+            // the game culls with it: areas outside the flat game view were missing at fixed places in the headset
+            // view (tests 075, first headset test). Give it the headset frustum, a little wider (CullFovMargin).
+            if (g_cullMargin > 0.0f && o_BuildProj) {
+                float cur[4], nf[2]; int vp[2];
+                memcpy(cur, (const uint8_t*)cam + 0x3e0, 16); memcpy(nf, (const uint8_t*)cam + 0x3f0, 8); memcpy(vp, (const uint8_t*)cam + 0xe8, 8);
+                float l = cur[0], r = cur[1], d = cur[2], u = cur[3];
+                if (HeadApplyProjection(l, r, d, u) && nf[0] > 0.0f && nf[1] > nf[0] && vp[0] > 0 && vp[1] > 0) {
+                    // The volumetric fog / light shafts are built with THIS camera's projection and applied with the
+                    // other one's: any difference shows as translucent slabs (shadows of near trunks, magnified and
+                    // displaced) that slide when the head turns - the "shadows attached to the HMD" of every headset
+                    // test (user's video, tests 099-103: slabs change with CullFovMargin 1.0 / 1.1 / 1.6).
+                    // So at margin 1 this camera gets exactly what the projection camera got, near/far included.
+                    float want[4] = { atanf(tanf(l) * g_cullMargin), atanf(tanf(r) * g_cullMargin), atanf(tanf(d) * g_cullMargin), atanf(tanf(u) * g_cullMargin) };
+                    if (fabsf(g_cullMargin - 1.0f) < 0.005f && g_pProj.ok) { memcpy(want, g_pProj.a, 16); nf[0] = g_pProj.n; nf[1] = g_pProj.f; vp[0] = g_pProj.w; vp[1] = g_pProj.h; }
+                    float curNf[2]; memcpy(curNf, (const uint8_t*)cam + 0x3f0, 8);
+                    bool diff = fabsf(curNf[0] - nf[0]) > 1e-6f || fabsf(curNf[1] - nf[1]) > 1e-3f;
+                    for (int i = 0; i < 4; ++i) if (fabsf(want[i] - cur[i]) > 1e-6f) diff = true;
+                    if (diff) {
+                        o_BuildProj(cam, vp[0], vp[1], want[0], want[1], want[2], want[3], nf[0], nf[1]);
+                        static int logs = 0; if (logs++ < 3) LOGI("camera: culling camera %p frustum %.1f %.1f %.1f %.1f deg -> %.1f %.1f %.1f %.1f deg", cam,
+                            cur[0] * 57.2958f, cur[1] * 57.2958f, cur[2] * 57.2958f, cur[3] * 57.2958f, want[0] * 57.2958f, want[1] * 57.2958f, want[2] * 57.2958f, want[3] * 57.2958f);
+                        s_cullSets++;
+                    }
+                }
+            }
+            return;
+        }
+    }
+    o_SetTransform(cam, m);
+}
+
+void __fastcall hk_BuildProj(void* cam, int w, int h, float l, float r, float d, float u, float n, float f) {
+    uintptr_t c = (uintptr_t)cam;
+    {
+        std::lock_guard<std::mutex> lk(g_selM);
+        if (w >= 480 && h >= 270 && w != h) {   // (with an upscaler the main picture is far smaller than the window: 960x540 for DLSS Performance at 1080p)
+            g_renderW = w; g_renderH = h;
+            uint64_t k = ++g_nP[c];
+            if (c == g_mainP) g_cntP = k;
+            else if (k > g_cntP + 30) { g_mainP = c; g_cntP = k; LOGI("camera: main projection camera %p (%dx%d)", cam, w, h); }
+        }
+    }
+    if (g_cameraLog) {
+        std::lock_guard<std::mutex> lk(g_m);
+        CamStat& s = g_cams[c];
+        s.projs++; s.w = w; s.h = h; s.ang[0] = l; s.ang[1] = r; s.ang[2] = d; s.ang[3] = u; s.nf[0] = n; s.nf[1] = f; s.vt = *(uintptr_t*)cam;
+        if (s.projs <= 3) LOGI("cam BuildProj %p (vt rva %llx) %dx%d angles L %.2f R %.2f D %.2f U %.2f deg near %.3f far %.1f", cam, (unsigned long long)(s.vt - g_base),
+                               w, h, l * 57.2958f, r * 57.2958f, d * 57.2958f, u * 57.2958f, n, f);
+    }
+    if (c == g_mainP && HeadTrackedMode()) {
+        g_gameVFovDeg.store((d + u) * 57.29578f, std::memory_order_relaxed);   // what the game asked for (zoom while aiming?), before the headset's frustum replaces it
+        HeadApplyProjection(l, r, d, u);
+        if (!HeadTitleNow()) { const float ang[4] = { l, r, d, u }; RenderResOnProjection(w, h, ang); }   // (title: keep the size, its frustum is the game's own)
+        g_pProj.w = w; g_pProj.h = h; g_pProj.a[0] = l; g_pProj.a[1] = r; g_pProj.a[2] = d; g_pProj.a[3] = u; g_pProj.n = n; g_pProj.f = f; g_pProj.ok = true;
+    }
+    o_BuildProj(cam, w, h, l, r, d, u, n, f);
+}
+
+bool CheckSig(uintptr_t rva, const uint8_t* sig, const char* name) {
+    uint8_t cur[16]; SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (void*)(g_base + rva), cur, 16, &got) || got != 16 || memcmp(cur, sig, 16) != 0) {
+        LOGE("camera: %s at rva %llx has unexpected bytes (game updated or still packed); not hooked", name, (unsigned long long)rva);
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+void CameraInstallLate() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    g_base = (uintptr_t)GetModuleHandleW(nullptr);
+    if (CheckSig(kSetTransform, kSigSetTransform, "PerspectiveCamera::SetTransform"))
+        Hook((void*)(g_base + kSetTransform), (void*)hk_SetTransform, (void**)&o_SetTransform, "PerspectiveCamera::SetTransform");
+    if (CheckSig(kBuildProj, kSigBuildProj, "PerspectiveCamera::BuildProjection"))
+        Hook((void*)(g_base + kBuildProj), (void*)hk_BuildProj, (void**)&o_BuildProj, "PerspectiveCamera::BuildProjection");
+}
+
+uintptr_t MainCamera() { return g_mainT; }
+
+void CameraReport(char* buf, size_t size) {
+    if (!g_cameraLog) { snprintf(buf, size, "camera: off"); return; }
+    std::lock_guard<std::mutex> lk(g_m);
+    // the camera with the most SetTransform calls and the one with the most BuildProj calls
+    uintptr_t bestT = 0, bestP = 0; uint64_t nT = 0, nP = 0;
+    for (auto& kv : g_cams) { if (kv.second.sets > nT) { nT = kv.second.sets; bestT = kv.first; } if (kv.second.projs > nP) { nP = kv.second.projs; bestP = kv.first; } }
+    std::string s = "camera:";
+    auto dumpObj = [&](uintptr_t cam, const char* tag) {
+        float f[16]; SIZE_T got = 0; char b[700];
+        const CamStat& c = g_cams[cam];
+        snprintf(b, sizeof(b), " | %s %p sets %llu projs %llu last SetTransform [%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f]", tag, (void*)cam,
+                 (unsigned long long)c.sets, (unsigned long long)c.projs, c.m[0], c.m[1], c.m[2], c.m[3], c.m[4], c.m[5], c.m[6], c.m[7], c.m[8], c.m[9], c.m[10], c.m[11]);
+        s += b;
+        if (ReadProcessMemory(GetCurrentProcess(), (void*)(cam + 0x40), f, 48, &got)) {
+            snprintf(b, sizeof(b), " +0x40 [%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f]", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]); s += b; }
+        if (ReadProcessMemory(GetCurrentProcess(), (void*)(cam + 0x1e0), f, 36, &got)) {
+            snprintf(b, sizeof(b), " +0x1e0 [%.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f]", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]); s += b; }
+        if (ReadProcessMemory(GetCurrentProcess(), (void*)(cam + 0x3e0), f, 24, &got)) {
+            snprintf(b, sizeof(b), " ang/nf [%.3f %.3f %.3f %.3f %.3f %.1f]", f[0], f[1], f[2], f[3], f[4], f[5]); s += b; }
+        int vp[2]; if (ReadProcessMemory(GetCurrentProcess(), (void*)(cam + 0xe8), vp, 8, &got)) { snprintf(b, sizeof(b), " vp %dx%d", vp[0], vp[1]); s += b; }
+    };
+    if (bestT) dumpObj(bestT, "transform-cam");
+    if (bestP && bestP != bestT) dumpObj(bestP, "proj-cam");
+    snprintf(buf, size, "%s", s.c_str());
+}
+} // namespace so6vr

@@ -1,0 +1,481 @@
+#include <atomic>
+// In-headset settings menu (vrkit) for the SO6 VR mod: registers config.txt settings with the menu and
+// hands the menu texture to the XR thread. Open with L3+R3 (hold) or Insert.
+#include "temporal.h"
+#include "menu_options.h"
+#include "vrkit_record.h"
+#include "vrkit_menu_core.h"
+#include <mutex>
+#include <atomic>
+namespace vrkit { namespace record { void RegisterMenuPage(const char* page, const wchar_t* logFolder, void (*beforeQuit)(), void (*extraRows)(const char* page)); } }
+#include "config.h"
+#include "log.h"
+#include "render_res.h"
+#include "head_tracking.h"
+#include "xr_runtime.h"
+#include "vrkit_options.h"
+#include "vrkit_menu.h"
+#include <windows.h>
+#include <string>
+#include <cstdio>
+
+#define SO6VR_MENU_TITLE "Where Winds Meet VR"
+
+#include "mod_paths.h"
+namespace so6vr {
+int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
+extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
+
+// Things that wait on the desktop where the headset does not show them. The game's login is a window of NetEase's
+// account SDK (class MPAY_...), not part of the game's picture: with the headset on, nothing seemed to happen after
+// "Enter game". While such a window is open the panel shows a notice. Message boxes of the game's process (the
+// NVIDIA driver box, "Download Notification") get one too. Only class names and visibility are read: nothing here
+// sends a message to another thread's window (GetWindowText did that once and deadlocked, see FINDINGS).
+namespace {
+struct DeskScan { int login = 0, box = 0; wchar_t cls[64] = L""; DWORD pid = 0; };
+BOOL CALLBACK DeskEnum(HWND w, LPARAM lp) {
+    DeskScan& s = *(DeskScan*)lp;
+    if (!IsWindowVisible(w)) return TRUE;
+    wchar_t c[64] = L""; if (!GetClassNameW(w, c, 64)) return TRUE;
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    if (_wcsnicmp(c, L"MPAY", 4) == 0) { s.login++; wcscpy_s(s.cls, c); s.pid = pid; }
+    else if (pid == GetCurrentProcessId() && wcscmp(c, L"#32770") == 0) { s.box++; if (!s.login) { wcscpy_s(s.cls, c); s.pid = pid; } }
+    return TRUE;
+}
+void DesktopNoticeTick() {
+    static int n = 0; static int state = 0;
+    if (++n % 20) return;
+    DeskScan s; EnumWindows(DeskEnum, (LPARAM)&s);
+    const int now = s.login ? 1 : s.box ? 2 : 0;
+    if (now == state) return;
+    state = now;
+    if (now == 1) vrkit::menu::core::SetNotice("Log in on the desktop\nThe game's login window is open on your monitor.\nIt is not visible in the headset.\nSteamVR dashboard > Desktop shows it without taking the headset off.");
+    else if (now == 2) vrkit::menu::core::SetNotice("A message on the desktop is waiting\nThe game has opened a message box on your monitor.\nIt is not visible in the headset.");
+    else vrkit::menu::core::SetNotice(nullptr);
+    if (now) LOGI("notice: %s (window class %ls, process %lu%s)", now == 1 ? "login window on the desktop" : "message box on the desktop", s.cls, (unsigned long)s.pid, s.pid == GetCurrentProcessId() ? " = the game" : "");
+    else LOGI("notice: the desktop window is gone");
+}
+}
+bool D12Active();
+int g_menuShots = 0;   // 1 = requested, 2 = running (Debug page: pictures of all menu pages)
+extern int g_camPosField, g_fixCamPos, g_patchPos, g_stereoGroups, g_histSwap, g_relPure, g_skipShadow, g_patchEarly, g_afr;
+extern float g_stereoUnits, g_cullMargin;
+extern int g_matchAspect;
+extern int g_d12History; extern int g_camLockFlat; extern int g_flatCombo;
+extern std::atomic<bool> g_dumpKey;
+void WwmHudConfigure();
+extern const unsigned char g_fontAlegreyaRegular[], g_fontAlegreyaItalic[], g_fontAlegreyaMedium[];
+extern const int g_fontAlegreyaRegularSize, g_fontAlegreyaItalicSize, g_fontAlegreyaMediumSize;
+int g_menuSkin = 1;   // config MenuSkin: 1 = the game's look, 0 = plain
+
+void DumpEyeBmp(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, const wchar_t* path, bool alpha);
+namespace {
+
+bool g_inited = false, g_failed = false;
+std::wstring g_cfgPath;
+
+// String mirrors for settings the config stores as numbers.
+std::string g_presetStr, g_fovStr, g_fovStrength, g_modeStr, g_resStr, g_reprojStr, g_anchorStr;
+
+const char* ModeStr(int m) { return m == Config::Flat ? "Flat" : m == Config::Mono ? "Mono" : m == Config::AER ? "AER" : "Native"; }
+
+void LogFn(const char* m) { LOGI("%s", m); }
+
+// Frame rate for the status line (measured between Update calls = presented frames).
+double g_fps = 0;
+LARGE_INTEGER g_last{}, g_qpf{};
+int g_frames = 0;
+
+std::string g_actualText = "-";
+std::string Status() {
+    uint32_t w = 0, h = 0;
+    RenderResCurrent(w, h);
+    char b[96];
+    int aw = 0, ah = 0, gw = 0, gh = 0;
+    bool lim = RenderResLimited(aw, ah, gw, gh);
+    if (gw > 0) snprintf(b, sizeof(b), "%.0f fps | %dx%d per eye%s", g_fps, gw, gh, lim ? " (game limit)" : "");
+    else snprintf(b, sizeof(b), "%.0f fps | %ux%u per eye", g_fps, w, h);
+    std::string rec = vrkit::record::StatusText();
+    return rec.empty() ? std::string(b) : std::string(b) + " | " + rec;
+}
+
+void Register() {
+    auto& o = vrkit::Options::Get();
+    Config& c = g_config;
+
+    // The menu offers Flat and Native only. Mono (not release quality) still works when set by hand in
+    // config.txt; it is then listed too, so opening the menu does not silently change the mode.
+    g_modeStr = ModeStr(c.renderMode == Config::AER ? Config::Mono : c.renderMode);
+    if (g_modeStr == "Native" && g_afr) g_modeStr = "AFR";
+    const bool showMono = g_modeStr == "Mono";
+    std::vector<std::string> modes = showMono ? std::vector<std::string>{"Flat", "Mono", "Native", "AFR"} : std::vector<std::string>{"Flat", "Native", "AFR"};
+    auto& mode = o.AddChoice("View", "RenderMode", "Render mode", &g_modeStr, modes,
+        "Flat: virtual screen. Native: both eyes rendered every frame. Alternate eye: one eye\nper frame - about twice the frame rate, but each eye is updated at half of it.",
+        [] {
+            int m = g_modeStr == "Flat" ? Config::Flat : g_modeStr == "Mono" ? Config::Mono : Config::Native;
+            g_afr = g_modeStr == "AFR" ? 1 : 0;
+            g_config.renderMode = m;
+            g_config.activeMode = m;
+            LOGI("menu: render mode -> %s", g_modeStr.c_str());
+        });
+    mode.choiceLabels = showMono ? std::vector<std::string>{"Flat screen", "Mono (head-tracked)", "Native stereo", "Alternate eye (AFR)"}
+                                    : std::vector<std::string>{"Flat screen", "Native stereo", "Alternate eye (AFR)"};
+
+    o.AddFloat("View", "WorldScale", "World scale", &c.worldScale, 0.05f, 10.0f, 0.05f, 2,
+        "1 = real-world scale for head movement and eye separation.\nLarger values exaggerate depth and head movement.");
+    o.AddBool("View", "HorizonLock", "Level horizon", &c.horizonLock,
+        "Remove the game camera's up/down tilt; look up and down with your head.");
+    // DX12: foveation. Both work in native stereo and alternate eye; they add up.
+    {
+        o.AddBool("View", "FoveatedDlss", "Foveated DLSS", &c.fovDlss,
+            "DLSS only works on the centre of each eye; the edge is upscaled with a cheap\nfilter. Saves a large part of DLSS's cost at big render sizes. Needs DLSS on in the\ngame. DirectX 12 only.",
+            [] { LOGI("menu: foveated DLSS -> %d", (int)g_config.fovDlss); })
+            .visible = [] { return D12Active(); };
+        o.AddFloat("View", "FoveatedDlssSize", "  sharp centre", &c.fovDlssSize, 0.30f, 1.00f, 0.05f, 2,
+            "Size of the part DLSS still does, as a fraction of the eye picture's width and height.\nSmaller = faster, and the soft edge comes closer to where you look.")
+            .visible = [] { return D12Active() && g_config.fovDlss; };
+        o.AddBool("View", "FoveatedDlssBorder", "  show its border", &c.fovDlssBorder, "Draw a red frame around the sharp centre (for setting it up).")
+            .visible = [] { return D12Active() && g_config.fovDlss; };
+        g_presetStr = c.dlssPreset > 0 && c.dlssPreset < 27 ? std::string(1, char('A' + c.dlssPreset - 1)) : "Game";
+        o.AddChoice("View", "DlssPreset", "DLSS model preset", &g_presetStr, {"Game", "E", "F", "J", "K", "L", "M"},
+            "Which DLSS model the game's DLSS runs, whatever quality mode is set in the game.\nGame = the game's own choice (Quality -> K). E / F: older models. J / K: first\ntransformer models. L / M: newest (DLSS 4.5; M for Performance, L for Ultra\nPerformance by NVIDIA's own table). Needs a DLSS library that has the preset.\nWith foveated DLSS on it applies at once; otherwise when the game next sets DLSS\nup: change the DLSS quality in the game's menu once, or restart.",
+            [] { g_config.dlssPreset = g_presetStr.size() == 1 ? g_presetStr[0] - 'A' + 1 : 0; LOGI("menu: DLSS preset -> %s (%d)", g_presetStr.c_str(), g_config.dlssPreset); })
+            .visible = [] { return D12Active(); };
+        g_fovStr = c.fovRender == 1 ? "Mild" : c.fovRender == 2 ? "Medium" : c.fovRender == 3 ? "Strong" : "Off";
+        o.AddChoice("View", "FoveatedRendering", "Foveated rendering", &g_fovStr, {"Off", "Mild", "Medium", "Strong"},
+            "The edge of each eye is shaded with fewer pixels (variable rate shading).\nMild: half detail in the outer part only. Medium: half detail everywhere outside\nthe centre. Strong: as Medium, quarter detail at the very edge. DirectX 12 only.",
+            [] { g_config.fovRender = g_fovStr == "Mild" ? 1 : g_fovStr == "Medium" ? 2 : g_fovStr == "Strong" ? 3 : 0; LOGI("menu: foveated rendering -> %s", g_fovStr.c_str()); })
+            .visible = [] { return D12Active(); };
+        o.AddFloat("View", "FoveatedRenderingCentre", "  full-detail centre", &c.fovRenderInner, 0.20f, 0.90f, 0.05f, 2,
+            "How far from the middle of the eye picture full detail goes (0.5 = half way to the edge).")
+            .visible = [] { return D12Active() && g_config.fovRender > 0; };
+    }
+    g_reprojStr = c.reprojection == 1 ? "Mod" : "Runtime";
+    // Render size: the game's window or the headset's own size (render_res.cpp). Live.
+    g_resStr = c.renderResMode == Config::ResGame ? "Game" : c.renderResMode == Config::ResAuto ? "Auto" : "Custom";
+    {
+        std::vector<std::string> vals = {"Game", "Auto"}, labels = {"Game window", "Headset"};
+        if (c.renderResMode == Config::ResExplicit) { vals.push_back("Custom"); labels.push_back("Custom (config.txt)"); }
+        auto& rr = o.AddChoice("View", "RenderResolutionMode", "Render resolution", &g_resStr, vals,
+            "Size each eye is rendered at.\nGame window: the size of the game's window (as before).\n"
+            "Headset: the headset's own recommended size, whatever the monitor is - sharper, slower.",
+            [] { auto& c = g_config; if (g_resStr == "Game") c.renderResMode = Config::ResGame; else if (g_resStr == "Auto") c.renderResMode = Config::ResAuto;
+                 LOGI("menu: render resolution -> %s", g_resStr.c_str()); });
+        rr.choiceLabels = labels;
+    }
+    o.AddFloat("View", "RenderScale", "Resolution scale", &c.renderScale, 0.3f, 3.0f, 0.05f, 2,
+        "Multiplies the Headset size. 1.0 = what the headset recommends. Lower it for more frames\nper second; it changes a moment after you stop. The game never renders wider than its own\nresolution setting: the line at the bottom says what it really renders.")
+        .visible = [] { return g_config.renderResMode != Config::ResGame; };
+    {   // read-only row: what the game really renders (the game caps the width at its own resolution setting)
+        auto& ar = o.AddChoice("View", "", "Actually rendered", &g_actualText, {""},
+            "What the game really renders per eye. It never renders wider than the width of its own\nresolution setting: \"game limit\" means the scale asks for more than that. Raise the game's\nresolution (NVIDIA DSR / AMD VSR give sizes above the monitor's) or lower the scale.");
+        ar.visible = [] { return g_config.renderResMode != Config::ResGame; };
+    }
+    // (No foveated-rendering rows: NVIDIA variable-rate shading cannot be used with this game, see FINDINGS 0.9.27.)
+    o.AddFloat("View", "LumaSharpen", "Sharpening", &c.sharpen, 0.0f, 10.0f, 0.05f, 2,
+        "LumaSharpen on the headset picture (not the HUD). 0 = off, 0.65 = the usual setting, up to 10.\nChanges at once - use it to tell softness from other problems.");
+    auto& rp = o.AddChoice("View", "Reprojection", "Reprojection", &g_reprojStr, {"Mod", "Runtime"},
+        "Who corrects each frame for head movement between rendering and display.\nMod is recommended.",
+        [] { g_config.reprojection = g_reprojStr == "Mod" ? 1 : 0; });
+    rp.choiceLabels = {"Mod (recommended)", "SteamVR / driver"};
+    o.AddFloat("View", "PredictionFrames", "Pose prediction (frames)", &c.predictionFrames, 0.0f, 5.0f, 0.25f, 2,
+        "How far ahead the head pose is predicted, in headset frames.\nLower if the view lags, raise if it overshoots.");
+    o.AddAction("View", "Recentre view (F9)", [] { HeadTrackRequestRecenter(); }, "Makes the current head position and direction the centre.");
+
+    // HUD
+    o.AddBool("HUD", "HudLayer", "HUD on its own panel", &c.hudLayer,
+        "Show the game's HUD on a flat panel instead of inside the 3D image.\nApplies from the next frame.",
+        [] { WwmHudConfigure(); });
+    o.AddFloat("HUD", "HudDistance", "Distance (m)", &c.hudDistance, 0.3f, 10.0f, 0.05f, 2, "How far away the HUD panel is.");
+    o.AddFloat("HUD", "HudWidth", "Width (m)", &c.hudWidth, 0.2f, 10.0f, 0.05f, 2, "Width of the HUD panel; its height follows the HUD's shape.");
+    o.AddFloat("HUD", "HudOffsetY", "Height offset (m)", &c.hudOffsetY, -2.0f, 2.0f, 0.01f, 2, "Up (+) or down (-) from eye level.");
+    o.AddBool("HUD", "AimHud", "Far HUD while aiming (LT + RT)", &c.aimHud,
+        "While LT and RT are held together (bow aim) the HUD panel moves out to the\ndistance below and grows with it, so it looks the same size: the crosshair\nthen sits at the target's depth instead of doubling in front of it.");
+    o.AddFloat("HUD", "AimHudDistance", "HUD distance while aiming (m)", &c.aimHudDistance, 1.0f, 50.0f, 0.5f, 1, "How far away the HUD panel is while aiming.");
+    {   static std::string aimWith; aimWith = c.aimWith == 1 ? "Head" : "Right stick";
+        o.AddChoice("HUD", "AimWith", "Aim with (while LT + RT held)", &aimWith, {"Right stick", "Head"},
+            "Right stick: the game's own aiming.\nHead: while LT and RT are held the arrow goes where you look. The view stays\nwith your head, the mod steers the game's camera there with the right stick\nthe game reads, and your own right stick turns the view. The crosshair shows\nwhere the camera really points.",
+            [] { g_config.aimWith = aimWith == "Head" ? 1 : 0; LOGI("menu: aim with -> %s", aimWith.c_str()); }); }
+    {   static std::string steer; steer = c.aimSteer == 1 ? "Right stick" : "Mouse";
+        o.AddChoice("HUD", "AimSteer", "Head aim steers the camera by", &steer, {"Right stick", "Mouse"},
+            "How the mod turns the game's camera to where you look.\nRight stick: for playing with a gamepad. Set the game's controller\nsensitivity to maximum so the camera can keep up with your head.\nMouse: only for playing with keyboard and mouse. With a gamepad the game\nputs the bow away as soon as it sees mouse movement.",
+            [] { g_config.aimSteer = steer == "Right stick" ? 1 : 0; LOGI("menu: head aim steering -> %s", steer.c_str()); }); }
+    g_anchorStr = c.hudAnchor == 1 ? "Head" : "World";
+    auto& an = o.AddChoice("HUD", "HudAnchor", "Anchor", &g_anchorStr, {"World", "Head"},
+        "World: fixed in front of you (Recentre moves it). Head: follows your head.",
+        [] { g_config.hudAnchor = g_anchorStr == "Head" ? 1 : 0; });
+    an.choiceLabels = {"World (fixed)", "Head (follows)"};
+    o.AddBool("HUD", "HudOnDesktop", "HUD on the monitor", &c.hudOnDesktop, "Also draw the HUD over the image on the monitor.");
+    o.AddAction("HUD", "Show / hide HUD panel (F10)", [] { XrToggleHud(); });
+
+    // Test switches: live, NOT saved (every start begins with the config.txt values)
+    static bool dFix, dPos, dGroups, dHist;
+    dFix = g_fixCamPos != 0; dPos = g_patchPos != 0; dGroups = g_stereoGroups != 0; dHist = g_histSwap != 0;
+    static bool dField; dField = g_camPosField != 0;
+    o.AddBool("Test", "", "Head position in the game camera", &dField,
+        "CameraPositionField. The game's camera object gets the head-tracked position,\nso everything it draws follows head movement. Off = 0.9.12 behaviour.",
+        [] { g_camPosField = dField ? 1 : 0; LOGI("menu: CameraPositionField -> %d", g_camPosField); });
+    o.AddBool("Test", "", "Camera position fix", &dFix,
+        "FixCameraPosition. The game's camera-position constant follows the head\n(lighting and shadows). Off = 0.9.8 behaviour.",
+        [] { g_fixCamPos = dFix ? 1 : 0; LOGI("menu: FixCameraPosition -> %d", g_fixCamPos); });
+    o.AddBool("Test", "", "Right eye: own camera position", &dPos,
+        "StereoPatchPosition. The right eye's camera position / camera matrices are\nmoved by the eye distance. Off = it keeps the left eye's.",
+        [] { g_patchPos = dPos ? 1 : 0; LOGI("menu: StereoPatchPosition -> %d", g_patchPos); });
+    static bool dAsp; dAsp = g_matchAspect != 0;
+    o.AddBool("Test", "", "Picture shape = headset view", &dAsp,
+        "MatchWindowAspect. Resizes the game window so the picture has the shape of\nthe headset's view. Off = shadows slide when the head turns.",
+        [] { g_matchAspect = dAsp ? 1 : 0; LOGI("menu: MatchWindowAspect -> %d", g_matchAspect); });
+    static bool dRel; dRel = g_relPure != 0;
+    o.AddBool("Test", "", "Right eye: no shift of camera-relative rows", &dRel,
+        "StereoRelRowsPure. On = grass / ground cover get their eye offset from the\ncamera position only. Off = 0.9.11 behaviour (moved twice, floats).",
+        [] { g_relPure = dRel ? 1 : 0; LOGI("menu: StereoRelRowsPure -> %d", g_relPure); });
+    o.AddBool("Test", "", "Right eye: per-object matrices", &dGroups,
+        "StereoPatchGroups. Off = only objects drawn with the per-view rows move\nin the right eye (most of the scene loses its depth).",
+        [] { g_stereoGroups = dGroups ? 1 : 0; LOGI("menu: StereoPatchGroups -> %d", g_stereoGroups); });
+    o.AddBool("Test", "", "Per-eye temporal history", &dHist,
+        "StereoHistory. Each eye keeps its own copies of the textures the game\ncarries from frame to frame.",
+        [] { g_histSwap = dHist ? 1 : 0; LOGI("menu: StereoHistory -> %d", g_histSwap); });
+    static bool dShadow; dShadow = g_skipShadow != 0;
+    o.AddBool("Test", "", "Right eye: reuse the shadow maps", &dShadow,
+        "StereoSkipShadowLists. The shadow maps are the same for both eyes: do not draw\nthem a second time. Saves GPU time. Off = drawn again for the right eye.",
+        [] { g_skipShadow = dShadow ? 1 : 0; LOGI("menu: StereoSkipShadowLists -> %d", g_skipShadow); });
+    static bool dCamLock; dCamLock = g_camLockFlat != 0;
+    o.AddBool("View", "CameraLockedFlat", "Flat screen for portrait scenes (creator, wardrobe)", &dCamLock,
+        "The character creator films the character with a camera of its own through a long\nlens. In 3D that picture would hang in front of your face and ignore your head.\nOn: the mod notices that another camera than the world's draws the scene and\nshows it on the flat screen for as long as that lasts. Off: always 3D.",
+        [] { g_camLockFlat = dCamLock ? 1 : 0; LOGI("menu: flat screen for portrait scenes -> %d", g_camLockFlat); })
+        .visible = [] { return D12Active(); };
+    {   static std::string combo; static const char* kCombo[4] = {"Off", "L3 + LT", "L3 + Start", "R3 + Back"};
+        combo = kCombo[g_flatCombo >= 0 && g_flatCombo <= 3 ? g_flatCombo : 0];
+        o.AddChoice("View", "FlatToggleCombo", "Flat screen <-> 3D button combo", &combo, {"Off", "L3 + LT", "L3 + Start", "R3 + Back"},
+            "Hold this combo for a third of a second to switch between the flat screen\nand 3D, for screens that look wrong in 3D. Pick one you do not press by\naccident in fights, or Off.",
+            [] { for (int k = 0; k < 4; ++k) if (combo == kCombo[k]) g_flatCombo = k; LOGI("menu: flat screen combo -> %s", combo.c_str()); }); }
+    static bool dEyeHist; dEyeHist = g_d12History >= 2;
+    o.AddBool("View", "PerEyeHistory", "Own shadow / lighting history per eye", &dEyeHist,
+        "Experimental, native mode, DirectX 12. The game smooths shadows and lighting over\nseveral frames. On: each eye continues from its own last frame. Off (default): both\neyes share one. No visible difference found so far; about 1 % slower when on.",
+        [] { g_d12History = dEyeHist ? 2 : 1; LOGI("menu: per-eye history -> %d", g_d12History); })
+        .visible = [] { return D12Active(); };
+    static bool dEarly; dEarly = g_patchEarly != 0;
+    o.AddBool("Test", "", "Right eye: prepare during the left eye", &dEarly,
+        "StereoPatchEarly. The right eye's data is computed while the graphics card still\ndraws the left eye, not after it. Same picture, less idle time. Off = as before.",
+        [] { g_patchEarly = dEarly ? 1 : 0; LOGI("menu: StereoPatchEarly -> %d", g_patchEarly); });
+    o.AddFloat("Test", "", "Eye separation scale", &g_stereoUnits, 0.0f, 4.0f, 0.25f, 2,
+        "StereoWorldUnitsPerMetre. 1 = real. 0 = both eyes identical (no depth).");
+    o.AddFloat("Test", "", "Culling margin", &g_cullMargin, 0.0f, 2.0f, 0.1f, 1,
+        "CullFovMargin. Keep at 1.0. Other values make grass smear towards the\ncentre of the view (0 = the game's own flat-screen culling).");
+    // Menu panel itself
+    vrkit::menu::AddPlacementOptions(o, c.menu);
+
+    // Debug (last page): record what the headset shows, with full logging, for a problem report
+    static std::wstring modDir = ModDir();
+    vrkit::record::RegisterMenuPage("Debug", modDir.c_str(), [] { LOGI("menu: 'Open the log folder and quit the game' - the game is ended on purpose"); },
+        [](const char* page) { vrkit::Options::Get().AddInt(page, "StatsIntervalSec", "Log statistics every (s)", &g_config.statsIntervalSec, 0, 120, 5,
+                "Seconds between performance lines in wwmvr.log (0 = off).");
+            vrkit::Options::Get().AddAction(page, "Write pictures (F11)", [] { g_dumpKey = true; LOGI("menu: dump requested"); },
+            "Writes both eye images and the HUD image into the mod folder\n(dumpNN_*.bmp). Use it while the picture is wrong.");
+            vrkit::Options::Get().AddAction(page, "Write pictures of all menu pages", [] { g_menuShots = 1; LOGI("menu: pictures of all pages requested"); },
+            "Writes one picture per page of this panel, with the current settings, and\na copy of config.txt into recordings\\menus_<time> in the mod folder."); });
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------------------
+// Debug capture (vrkit::record::Capture): the video is for reproducing a problem, so while it records the log
+// runs at full detail, and afterwards the capture folder also gets the log of exactly that time, both eye
+// pictures + the HUD picture, and one frame of all shader constants. Then the panel opens again.
+// ---------------------------------------------------------------------------------------------------------
+std::atomic<bool> g_captureLog{false};       // one log line per presented frame (d3d_hooks.cpp)
+extern std::wstring g_dumpDir; extern std::atomic<int> g_ringsReq; extern HWND g_gameWnd; extern const char* g_modVersion;
+void XrDescribe(char* buf, size_t size);
+void StereoReport(char* buf, size_t size); void HeadTrackReport(char* buf, size_t size);
+namespace {
+std::mutex g_capM; std::wstring g_capDir;
+std::atomic<int> g_capState{0};               // 0 idle, 1 video done (render thread: start the dumps), 2 dumps running
+long g_capLogFrom = -1; bool g_capSavedVerbose = false; int g_capSavedStats = 10; bool g_capRaised = false;
+int g_capFrames = 0;
+
+void CaptureLogSettings(const char* what) {
+    char hs[512]; XrDescribe(hs, sizeof hs);
+    uint32_t w = 0, h = 0; RenderResCurrent(w, h);
+    RECT rc{}; if (g_gameWnd) GetClientRect(g_gameWnd, &rc);
+    LOGI("capture %s: %s %s | %s | per eye %ux%u | game window %ldx%ld", what, SO6VR_MENU_TITLE, g_modVersion, hs, w, h, rc.right, rc.bottom);
+    LOGI("capture %s: mode %d, HUD layer %d (distance %.2f width %.2f offset %.2f anchor %d), prediction %.2f frames, reprojection %d",
+         what, (int)g_config.activeMode, (int)g_config.hudLayer, g_config.hudDistance, g_config.hudWidth, g_config.hudOffsetY,
+         g_config.hudAnchor, g_config.predictionFrames, g_config.reprojection);
+    LOGI("capture %s: live switches: CameraPositionField %d, FixCameraPosition %d, StereoPatchPosition %d, StereoPatchGroups %d, "
+         "StereoHistory %d, StereoRelRowsPure %d, MatchWindowAspect %d, CullFovMargin %.2f, eye separation scale %.2f",
+         what, g_camPosField, g_fixCamPos, g_patchPos, g_stereoGroups, g_histSwap, g_relPure, g_matchAspect, g_cullMargin, g_stereoUnits);
+}
+} // namespace
+
+void DumpBlackBox(const char* why);   // d3d_hooks.cpp
+std::string UpscalerModules();          // wwm_stereo.cpp
+// Recorder's control thread. Only flags and logging here; everything touching D3D happens in MenuOnPresent.
+void CaptureHook(int phase, const wchar_t* folder, bool fromReplay) {
+    std::lock_guard<std::mutex> lk(g_capM);
+    if (phase == 0) {
+        g_capLogFrom = Log::Tell();
+        LOGI("======== DEBUG CAPTURE START (video being recorded; logging at full detail until it ends) ========");
+        CaptureLogSettings("start");
+        g_capSavedVerbose = g_config.verboseLog; g_capSavedStats = g_config.statsIntervalSec; g_capRaised = true;
+        g_config.verboseLog = true;
+        g_config.statsIntervalSec = 1;            // every statistics line once a second instead of every 10 s
+        g_captureLog = true;                      // + one line per presented frame
+        return;
+    }
+    if (g_capRaised) { g_captureLog = false; g_config.verboseLog = g_capSavedVerbose; g_config.statsIntervalSec = g_capSavedStats; g_capRaised = false; }
+    if (fromReplay) { g_capLogFrom = -(768 * 1024); LOGI("======== DEBUG CAPTURE of the instant replay (the log is the normal one, last 768 KB) ========"); CaptureLogSettings("replay"); }
+    else LOGI("======== DEBUG CAPTURE: video finished, writing pictures and constants ========");
+    LOGI("capture: %s", UpscalerModules().c_str());
+    DumpBlackBox(fromReplay ? "instant replay capture" : "end of the debug capture");
+    g_capDir = folder ? folder : L"";
+    g_capState = 1;
+}
+
+// Render thread, every presented frame.
+static void CaptureOnPresent() {
+    int st = g_capState.load();
+    if (st == 0) return;
+    std::lock_guard<std::mutex> lk(g_capM);
+    if (st == 1) {
+        g_dumpDir = g_capDir;
+        g_dumpKey = true;                         // both eyes + HUD colour / alpha, as "dumpNN_*.bmp" in the capture folder
+        g_ringsReq = 1;                           // one frame of every constant ring -> rings.bin
+        g_capFrames = 0; g_capState = 2;
+        return;
+    }
+    // st == 2: give the dumps a few frames (the constants need two), at most ~3 s when nothing is being rendered
+    ++g_capFrames;
+    bool ringsDone = g_ringsReq.load() != 1;
+    if (g_capFrames < 6 || (!ringsDone && g_capFrames < 240)) return;
+    if (!ringsDone) { g_ringsReq = 0; LOGI("capture: no frame of constants was written (no stereo frame in this time)"); }
+    char buf[4096];
+    StereoReport(buf, sizeof buf); LOGI("capture end: %s", buf);
+    CaptureLogSettings("end");
+    LOGI("======== DEBUG CAPTURE END: %ls ========", g_capDir.c_str());
+    Log::CopyFrom(g_capLogFrom == -1 ? 0 : g_capLogFrom, (g_capDir + L"wwmvr_capture.log").c_str());
+    CopyFileW((ModDir() + L"\\config.txt").c_str(), (g_capDir + L"config.txt").c_str(), FALSE);
+    g_dumpDir.clear(); g_capLogFrom = -1;
+    g_capState = 0;
+    vrkit::menu::core::SetOpen(true);             // "done": the panel comes back, its status line names the folder
+}
+
+void MenuOnPresent(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    if (g_failed || !dev || !ctx) return;
+    if (!g_inited) {
+        g_inited = true;
+        g_cfgPath = ModDir() + L"\\config.txt";   // the mod's own folder (was: next to the exe = the game folder)
+        vrkit::SetLog(&LogFn);
+        Register();
+        vrkit::menu::Settings s;
+        s.title = SO6VR_MENU_TITLE;
+        s.configPath = g_cfgPath;
+        s.statusLine = &Status;
+        // the game's look: charcoal panel, ivory lettering, gold accents; Alegreya Sans is the closest open font
+        s.skin = g_menuSkin;
+        s.fontBody = { g_fontAlegreyaRegular, g_fontAlegreyaRegularSize };
+        s.fontItalic = { g_fontAlegreyaItalic, g_fontAlegreyaItalicSize };
+        s.fontTitle = { g_fontAlegreyaMedium, g_fontAlegreyaMediumSize };
+        if (!vrkit::menu::Init(dev, ctx, s)) { g_failed = true; LOGE("settings menu: init failed"); return; }
+        QueryPerformanceFrequency(&g_qpf); QueryPerformanceCounter(&g_last);
+        LOGI("settings menu ready (hold L3+R3 or press Insert)");
+    }
+    ++g_frames;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    double dt = double(now.QuadPart - g_last.QuadPart) / double(g_qpf.QuadPart);
+    if (dt >= 0.5) { g_fps = g_frames / dt; g_frames = 0; g_last = now; }
+
+    static int retry = 0;
+    if (++retry % 300 == 1) vrkit::input::InstallHooks();   // the game may load XInput late
+    // Gamepad: a combo held for 0.3 s = flat screen <-> the 3D mode used before (L3 + LT until 0.10.33, now a choice). For screens
+    // that do not work in 3D and that nobody can send a save for (online game). Config FlatToggleCombo = false: off.
+    if (g_flatCombo) {
+        unsigned short b = 0; unsigned char lt = 0, rt = 0; static ULONGLONG since = 0; static bool fired = false; static int backMode = Config::Native; static int backAfr = 0;
+        // which combo (panel, View page): 1 = L3 + LT, 2 = L3 + Start, 3 = R3 + Back. Never together with the other
+        // stick click: L3 + R3 opens the panel.
+        const bool pad = vrkit::input::LastPad(&b, &lt, &rt) && !vrkit::input::GameInputBlocked();
+        const bool l3 = (b & 0x0040) != 0, r3 = (b & 0x0080) != 0, start = (b & 0x0010) != 0, back = (b & 0x0020) != 0;
+        const bool down = pad && (g_flatCombo == 1 ? (l3 && !r3 && lt > 150) : g_flatCombo == 2 ? (l3 && !r3 && start) : g_flatCombo == 3 ? (r3 && !l3 && back) : false);
+        if (!down) { since = 0; fired = false; }
+        else if (!since) since = GetTickCount64();
+        else if (!fired && GetTickCount64() - since >= 300) {
+            fired = true;
+            if (g_config.activeMode != Config::Flat) { backMode = g_config.activeMode; backAfr = g_afr; g_config.renderMode = g_config.activeMode = Config::Flat; g_afr = 0; }
+            else { g_config.renderMode = g_config.activeMode = backMode; g_afr = backAfr; }
+            g_modeStr = g_config.activeMode == Config::Flat ? "Flat" : g_afr ? "AFR" : ModeStr(g_config.activeMode);   // (what the panel shows)
+            LOGI("pad: %s -> render mode %s", g_flatCombo == 1 ? "L3 + LT" : g_flatCombo == 2 ? "L3 + Start" : "R3 + Back", g_config.activeMode == Config::Flat ? "Flat" : g_afr ? "AFR" : ModeStr(g_config.activeMode));
+        }
+    }
+    CaptureOnPresent();
+    {   int aw = 0, ah = 0, gw = 0, gh = 0; bool lim = RenderResLimited(aw, ah, gw, gh); char t[96];
+        if (gw <= 0) snprintf(t, sizeof(t), "-");
+        else if (lim) snprintf(t, sizeof(t), "%dx%d - game limit (asked %dx%d)", gw, gh, aw, ah);
+        else if (RenderResClamped() && aw > 0 && gw < aw) snprintf(t, sizeof(t), "%dx%d, upscaled to %dx%d - LARGEST possible (8192 wide per eye)", gw, gh, aw, ah);
+        else if (RenderResClamped()) snprintf(t, sizeof(t), "%dx%d - LARGEST possible (8192 wide per eye)", gw, gh);
+        else if (aw > 0 && gw < aw - 8) snprintf(t, sizeof(t), "%dx%d, upscaled to %dx%d", gw, gh, aw, ah);
+        else snprintf(t, sizeof(t), "%dx%d", gw, gh);
+        g_actualText = t; }
+    DesktopNoticeTick();
+    {   // once, a few frames in: is HAGS on? Then the first page of the panel says so in red.
+        static int hagsDone = 0;
+        if (hagsDone < 120 && ++hagsDone == 120) {
+            const int st = HagsState();
+            if (st == 1 || g_config.debugHags == 1)
+                vrkit::menu::core::SetBanner("WARNING: Hardware-accelerated GPU scheduling (HAGS) is detected as ENABLED in Windows. It has caused problems with stereoscopy (no 3D depth) and HUD visibility, and should be turned off if you see such issues: Windows Settings > System > Display > Graphics > Default graphics settings, then restart the PC.");
+        }
+    }
+    {   // the aim combo (LT + RT held; short taps and trigger bounce do nothing): far HUD (xr_runtime.cpp) and head aim (wwm_head.cpp)
+        static ULONGLONG since = 0, lastDown = 0; static bool was = false, aim = false;
+        const ULONGLONG t = GetTickCount64(); unsigned short b = 0; unsigned char lt = 0, rt = 0;
+        const bool down = vrkit::input::LastPad(&b, &lt, &rt) && lt > 100 && rt > 100 && !vrkit::input::GameInputBlocked();
+        if (down) { if (!was) since = t; lastDown = t; if (t - since >= 120) aim = true; } else if (t - lastDown >= 150) aim = false;
+        was = down; g_aimHeld.store(aim || g_config.debugAim == 1, std::memory_order_relaxed);
+    }
+    bool open = vrkit::menu::Update();
+    { static bool tagged = false; if (!tagged && vrkit::menu::Texture()) { tagged = true; TemporalMarkModTexture(vrkit::menu::Texture()); } }
+    XrPublishMenu(open ? vrkit::menu::Texture() : nullptr);
+    // Diagnostic: write the menu image once, a second after it first opens.
+    static int openFrames = 0; static bool dumped = false;
+    openFrames = open ? openFrames + 1 : 0;
+    if (open && openFrames % 15 == 14) {   // test hook: a file "menu.now" in the mod folder asks for a picture of the panel
+        std::wstring p = ModDir() + L"\\menu.now";
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(p.c_str());
+            DumpEyeBmp(ctx, vrkit::menu::Texture(), (ModDir() + L"\\menu_rgb.bmp").c_str(), false);
+            DumpEyeBmp(ctx, vrkit::menu::Texture(), (ModDir() + L"\\menu_alpha.bmp").c_str(), true);
+            LOGI("menu: panel picture written");
+        }
+    }
+    // Debug page: "Write pictures of all menu pages" - walk the cursor through every page (long pages: several
+    // stops) and write the panel texture a few frames after each move. A file "menus.now" asks for the same.
+    {   static std::vector<std::pair<int, int>> stops; static size_t at = 0; static int wait = 0, savePage = 0, saveSel = 0; static std::wstring dir;
+        namespace mc = vrkit::menu::core;
+        if (open && g_menuShots == 0 && openFrames % 15 == 7) { std::wstring p = ModDir() + L"\\menus.now"; if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) { DeleteFileW(p.c_str()); g_menuShots = 1; } }
+        if (g_menuShots == 1 && open) {
+            stops.clear(); at = 0;
+            for (int p = 0; p < mc::PageCount(); ++p) { int n = mc::PageRows(p); stops.push_back({ p, 0 }); for (int r = 8; r < n; r += 8) stops.push_back({ p, (std::min)(r + 4, n - 1) }); }
+            SYSTEMTIME t; GetLocalTime(&t); wchar_t nm[64]; swprintf(nm, 64, L"menus_%04d%02d%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            CreateDirectoryW((ModDir() + L"\\recordings").c_str(), nullptr); dir = ModDir() + L"\\recordings\\" + nm; CreateDirectoryW(dir.c_str(), nullptr);
+            CopyFileW(g_cfgPath.c_str(), (dir + L"\\config.txt").c_str(), FALSE);
+            mc::GetCursor(savePage, saveSel);
+            if (stops.empty()) g_menuShots = 0; else { mc::SetCursor(stops[0].first, stops[0].second); wait = 4; g_menuShots = 2; }
+        } else if (g_menuShots == 2) {
+            if (!open) { g_menuShots = 0; LOGI("menu: pictures of all pages stopped (panel closed)"); }
+            else if (--wait <= 0) {
+                auto pages = vrkit::Options::Get().Pages(); int pg = stops[at].first; int part = 0; for (size_t k = 0; k < at; ++k) if (stops[k].first == pg) part++;
+                std::string pn = pg < (int)pages.size() ? pages[pg] : "page"; for (auto& c : pn) if (!isalnum((unsigned char)c)) c = '_';
+                wchar_t fn[96]; swprintf(fn, 96, L"\\%02d_%hs%hs.bmp", pg + 1, pn.c_str(), part == 0 ? "" : part == 1 ? "_b" : part == 2 ? "_c" : "_d");
+                DumpEyeBmp(ctx, vrkit::menu::Texture(), (dir + fn).c_str(), false);
+                if (++at >= stops.size()) { mc::SetCursor(savePage, saveSel); g_menuShots = 0; LOGI("menu: %zu pictures of all pages written to %ls", stops.size(), dir.c_str()); }
+                else { mc::SetCursor(stops[at].first, stops[at].second); wait = 4; }
+            }
+        }
+    }
+    if (g_config.debugMenuDump && !dumped && openFrames == 60) {
+        dumped = true;
+        std::wstring dir = g_cfgPath.substr(0, g_cfgPath.find_last_of(L'\\'));
+        DumpEyeBmp(ctx, vrkit::menu::Texture(), (dir + L"\\so6vr_menu_rgb.bmp").c_str(), false);
+        DumpEyeBmp(ctx, vrkit::menu::Texture(), (dir + L"\\so6vr_menu_alpha.bmp").c_str(), true);
+    }
+}
+
+} // namespace so6vr
