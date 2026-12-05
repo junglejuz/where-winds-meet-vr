@@ -19,7 +19,7 @@ thread_local int t_d12Mirror = 0;
 // Test switch (config D12Test): 1 = record the shadow lists but never execute them; 2 = execute them without the
 // redirection to the twins (the right eye is then a plain second copy of the left); 0 = normal.
 int g_d12Test = 0;
-void D12HudOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b); void D12HistOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b);
+void D12DepthOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b); void D12HudOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b); void D12HistOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b);
 void D12CopyNote(ID3D12Resource* d, ID3D12Resource* s); void D12CopyDump(const D3D12_TEXTURE_COPY_LOCATION* d, const D3D12_TEXTURE_COPY_LOCATION* s);
 uint64_t D12ViewRangeGen(); bool D12ShadowSkipClear(D3D12_CPU_DESCRIPTOR_HANDLE h);
 std::atomic<uint64_t> s_twinStale{0};
@@ -236,6 +236,7 @@ void STDMETHODCALLTYPE hk_ResourceBarrier(CL* c, UINT n, const D3D12_RESOURCE_BA
     if (t_d12Mirror) return;
     if (n && b) D12HudOnBarrier(c, n, b);   // (which list opens the back buffer: UI layer, dx12_bridge.cpp)
     if (n && b) D12HistOnBarrier(c, n, b);   // (per-eye temporal pictures, dx12_hist.cpp)
+    if (n && b) D12DepthOnBarrier(c, n, b);   // (state of the scene depth, dx12_depth.cpp)
     D12_MIRROR(c, ResourceBarrier(n, b));
 }
 HK(27, ExecuteBundle, void, (CL* c, ID3D12GraphicsCommandList* b), (c, b), ExecuteBundle(b))

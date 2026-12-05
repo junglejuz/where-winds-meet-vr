@@ -40,6 +40,7 @@ static const char* kDefaultConfig =
     "#   Flat   = a flat virtual screen in front of you\n"
     "#   Native = full per-eye stereo (each eye rendered separately)\n"
     "#   AFR    = alternate-eye stereo: one eye per game frame (about twice the frame rate, each eye at half of it)\n"
+    "#   FastAER = one eye drawn per game frame, the other rebuilt from it (both eyes new every frame at about the cost of one)\n"
     "# The title screen always uses the flat screen.\n"
     "# Hotkeys in game: F8 switches between Flat and this mode, F9 recentres the view.\n"
     "RenderMode = Native\n"
@@ -288,6 +289,10 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "StereoPosDiag")) { extern int g_posDiag; g_posDiag = iv; }
         else if (EqNoCase(key, "StereoPatchPosition")) { extern int g_patchPos; g_patchPos = iv; }
         else if (EqNoCase(key, "SymmetricFov")) { extern int g_symmetricFov; g_symmetricFov = iv; }
+        else if (EqNoCase(key, "FastAerDebug")) { extern int g_aerDebug; g_aerDebug = iv; }
+        else if (EqNoCase(key, "FastAerHistory")) { extern int g_aerHistory; g_aerHistory = iv; }
+        else if (EqNoCase(key, "FastAerGapReach")) { extern float g_aerReach; g_aerReach = (float)atof(val.c_str()); }
+        else if (EqNoCase(key, "FastAerDepthTrace")) { extern int g_aerDepthTrace; g_aerDepthTrace = iv; }
         else if (EqNoCase(key, "StereoHistoryMax")) g_config.stereoHistoryMax = iv < 0 ? 0 : (iv > 64 ? 64 : iv);
         else if (EqNoCase(key, "Foveation")) g_config.foveation = (EqNoCase(val, "Gaze") || EqNoCase(val, "Eye") || iv == 2) ? 2 : (EqNoCase(val, "Fixed") || EqNoCase(val, "true") || EqNoCase(val, "on") || iv == 1) ? 1 : 0;
         else if (EqNoCase(key, "DebugFakeGaze")) g_config.debugFakeGaze = bv;
@@ -333,7 +338,8 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "DumpExeAfterSec")) { extern int g_dumpExeAfterSec; g_dumpExeAfterSec = iv; }
         else if (EqNoCase(key, "RenderMode")) {
             extern int g_afr;
-            if (EqNoCase(val, "AFR") || EqNoCase(val, "AER")) { g_config.renderMode = Config::Native; g_afr = 1; }
+            if (EqNoCase(val, "FastAER") || EqNoCase(val, "Fast AER") || EqNoCase(val, "FastAFR")) { g_config.renderMode = Config::Native; g_afr = 2; }
+            else if (EqNoCase(val, "AFR") || EqNoCase(val, "AER")) { g_config.renderMode = Config::Native; g_afr = 1; }
             else if (EqNoCase(val, "Native")) { g_config.renderMode = Config::Native; g_afr = 0; }
             else if (EqNoCase(val, "Flat"))   g_config.renderMode = Config::Flat;
             else if (EqNoCase(val, "Mono"))   g_config.renderMode = Config::Mono;

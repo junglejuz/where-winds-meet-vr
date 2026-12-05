@@ -3,7 +3,7 @@
 A native VR mod for **Where Winds Meet** (NetEase, Messiah engine), DirectX 12. Real stereo for both eyes, head
 tracking, the game's HUD on a panel in front of you, DLSS with foveation. OpenXR.
 
-Status: **test builds** (current: 0.10.34-dx12). It is an online game with an account; the mod is a DLL the game
+Status: **test builds** (current: 0.10.35-dx12). It is an online game with an account; the mod is a DLL the game
 loads and it does not touch the network or the game's files, but use it at your own risk.
 
 ## Install (players)
@@ -27,7 +27,7 @@ Settings, log and recordings live in `%LOCALAPPDATA%\WWMVR\` (`config.txt`, `wwm
 | `scripts/` | build scripts (Linux cross-build) |
 | `tools/` | analysis scripts used during development |
 | `FINDINGS.md` | the development log: everything learned about the engine and every dead end, oldest first |
-| `docs/` | topic notes |
+| `docs/` | topic notes: [HAGS](docs/HAGS.md), [Fast AER](docs/FAST_AER.md) |
 
 `src/loader`, `src/common`, `scripts/build.sh` and the D3D11 parts of `src/mod` are from the early D3D11 stage and are
 not part of the current build.

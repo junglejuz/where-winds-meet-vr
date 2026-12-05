@@ -1334,3 +1334,9 @@ So: something in the PATCHED constants; not the shadow maps, not the history.
 ### Per-eye history
 Now OFF by default (D12History = 1: report only; panel switch still there, marked experimental). It made no visible
 difference in any comparison.
+
+## DX12 stage 9: Fast AER, 0.10.35 (tests 270-274, 2026-12-05)
+Stereo reconstruction on alternate-eye rendering as a third render mode ("Fast AER"): see docs/FAST_AER.md for the
+method, the depth capture, the measurements and what went wrong on the way. Also in 0.10.24 - 0.10.34 (no stage note
+of their own): wardrobe flat-screen release rule, aim HUD distance (LT + RT), head aim (stick / mouse), login notice in
+the headset, HAGS detection and banner (docs/HAGS.md), flat-toggle combo choice, Advanced page folded into Debug.

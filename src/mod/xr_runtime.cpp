@@ -50,6 +50,8 @@
 #include <string>
 namespace so6vr {
 std::atomic<uint64_t> s_d12Afr[2];
+extern int g_afr; static bool g_aerDumpNow = false;
+bool FastAerReconstruct(ID3D11Device* dev, ID3D11DeviceContext* c, ID3D11Texture2D* drawn, ID3D11Texture2D* otherLast, int E, const HeadFrame& hf, ID3D11Texture2D** out); void FastAerReset(); void FastAerReport();
 void DumpEyeBmp(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, const wchar_t* path, bool alpha);
 struct HeadFrame; bool D12StereoRight(IDXGISwapChain* sc, const HeadFrame& hf, ID3D11Texture2D** right); bool D12HudTake(ID3D11Texture2D** left, ID3D11Texture2D** right, ID3D11Texture2D** hud); void D12HudDiscard(); bool D12HudTakeAfr(ID3D11Texture2D** hud); extern std::atomic<uint64_t> g_xrAfrTick;
 bool D12Active(); bool D12BridgeFrame(IDXGISwapChain* sc, ID3D11Device** dev, ID3D11DeviceContext** ctx, ID3D11Texture2D** frame);
@@ -1221,7 +1223,7 @@ void XrOnPresent(IDXGISwapChain* sc) {
             LOGI("d12 stereo: alternate-eye textures %ux%u format %d", fd.Width, fd.Height, (int)fd.Format);
         }
         const int E = hf.afrEye1 - 1; const uint64_t now = GetTickCount64();
-        if (now - lastTick > 500) have[0] = have[1] = false;
+        if (now - lastTick > 500) { have[0] = have[1] = false; FastAerReset(); }
         lastTick = now;
         g_gameContext->CopyResource(eye[E], d12Frame); lastEye[E] = hf; have[E] = true;
         if (!have[1 - E]) { g_gameContext->CopyResource(eye[1 - E], d12Frame); lastEye[1 - E] = hf; lastEye[1 - E].eyePose[1 - E] = hf.eyePose[E]; lastEye[1 - E].eyeFov[1 - E] = hf.eyeFov[E]; have[1 - E] = true; }
@@ -1229,10 +1231,21 @@ void XrOnPresent(IDXGISwapChain* sc) {
         s_d12Afr[E]++; g_xrAfrTick.store(now, std::memory_order_relaxed);
         ID3D11Texture2D* afrHud = nullptr; D12HudTakeAfr(&afrHud);   // the UI of this frame on its own layer (dx12_bridge.cpp)
         { static uint64_t n = 0; if ((++n % 20) == 9) { std::wstring p = ModDir() + L"\\dump.now"; if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) { DeleteFileW(p.c_str());
-            DumpEyeBmp(g_gameContext, eye[0], (ModDir() + L"\\eye_left.bmp").c_str(), false); DumpEyeBmp(g_gameContext, eye[1], (ModDir() + L"\\eye_right.bmp").c_str(), false);
+            g_aerDumpNow = true;
             if (afrHud) { DumpEyeBmp(g_gameContext, afrHud, (ModDir() + L"\\eye_hud.bmp").c_str(), false); DumpEyeBmp(g_gameContext, afrHud, (ModDir() + L"\\eye_hud_alpha.bmp").c_str(), true); } } } }
-        D12KeyDump(eye[0], eye[1], afrHud);
-        XrPublishStereo(eye[0], eye[1], pub, afrHud);
+        // Fast AER: the eye that was not drawn is rebuilt from this frame's picture and depth (fast_aer.cpp); both eyes
+        // then show this frame's moment and go out with this frame's poses. Without it (no depth, no view): plain AFR.
+        ID3D11Texture2D* pubEye[2] = { eye[0], eye[1] };
+        if (g_afr == 2) {
+            ID3D11Texture2D* rebuilt = nullptr;
+            if (FastAerReconstruct(g_gameDevice, g_gameContext, eye[E], eye[1 - E], E, hf, &rebuilt) && rebuilt) { pubEye[1 - E] = rebuilt; pub = hf; }
+        }
+        if (g_aerDumpNow) { g_aerDumpNow = false; static int seq = 0;   // two frames in a row (one of each eye drawn): dump.now, then a second pair *_2
+            DumpEyeBmp(g_gameContext, pubEye[0], (ModDir() + (seq ? L"\\eye_left_2.bmp" : L"\\eye_left.bmp")).c_str(), false); DumpEyeBmp(g_gameContext, pubEye[1], (ModDir() + (seq ? L"\\eye_right_2.bmp" : L"\\eye_right.bmp")).c_str(), false);
+            LOGI("d12 stereo: dump.now -> eye pictures%s (eye %d drawn, the other %s)", seq ? " _2" : "", E, pubEye[1 - E] != eye[1 - E] ? "rebuilt" : "its last frame");
+            if (g_afr == 2 && !seq) { seq = 1; g_aerDumpNow = true; } else seq = 0; }
+        D12KeyDump(pubEye[0], pubEye[1], afrHud);
+        XrPublishStereo(pubEye[0], pubEye[1], pub, afrHud);
         g_stereoPublished = false;   // (the flag is for the D3D11 order of calls)
         return;
     }

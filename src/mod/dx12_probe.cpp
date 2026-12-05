@@ -31,6 +31,7 @@ const D3D12_CPU_DESCRIPTOR_HANDLE* D12HudOnSetRT(ID3D12GraphicsCommandList* cl, 
 void D12HistOnReset(void* cl); void D12HistOnExecute(void* cl); void D12HistFrameEnd(ID3D12Device* dev, bool twoPass); void D12HudBeforeDraw(ID3D12GraphicsCommandList* cl); void D12HudOnClose(void* cl); void D12HudOnReset(void* cl); void D12HudOnExecute(void* cl);
 void D12HudHookDevice(ID3D12Device* d); void D12HudBackBuffers(IDXGISwapChain* sc); void D12HudReport(char* buf, size_t size);
 void D12BridgeWaitPending();
+void D12DepthOnSetRT(void* cl, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* ds); void D12DepthOnDraw(void* cl); void D12DepthOnReset(void* cl); void D12DepthOnClose(void* cl); void D12DepthOnExecute(void* cl); void D12DepthPick(ID3D12Device* d12); void D12DepthReport(); extern int g_aerWanted;
 void D12TexDumpArm();
 void D12CopyNote(ID3D12Resource* d, ID3D12Resource* s); void D12CopyLogFrame();
 void D12ViewSnapshot(); void D12ViewWantSnapshots(bool on);
@@ -91,10 +92,10 @@ std::atomic<bool> g_listHooked{false};
 std::mutex g_callMu; std::vector<std::vector<ID3D12CommandList*>> g_frameCalls; std::vector<void*> g_frameLists; bool g_frameReset = false;
 std::atomic<bool> g_newFrame{false};   // a Present has happened: the next submission starts a new frame
 
-void STDMETHODCALLTYPE hk_DrawI(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, UINT e) { D12_PASS(o_DrawI(c, a, b, d, e)); Stat(c)->draws++; D12HudBeforeDraw(c); o_DrawI(c, a, b, d, e); if (!D12ShadowSkip(c)) D12_MIRROR(c, DrawInstanced(a, b, d, e)); }
-void STDMETHODCALLTYPE hk_DrawII(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, INT e, UINT f) { D12_PASS(o_DrawII(c, a, b, d, e, f)); Stat(c)->draws++; D12HudBeforeDraw(c); o_DrawII(c, a, b, d, e, f); if (!D12ShadowSkip(c)) D12_MIRROR(c, DrawIndexedInstanced(a, b, d, e, f)); }
+void STDMETHODCALLTYPE hk_DrawI(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, UINT e) { D12_PASS(o_DrawI(c, a, b, d, e)); Stat(c)->draws++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_DrawI(c, a, b, d, e); if (!D12ShadowSkip(c)) D12_MIRROR(c, DrawInstanced(a, b, d, e)); }
+void STDMETHODCALLTYPE hk_DrawII(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, INT e, UINT f) { D12_PASS(o_DrawII(c, a, b, d, e, f)); Stat(c)->draws++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_DrawII(c, a, b, d, e, f); if (!D12ShadowSkip(c)) D12_MIRROR(c, DrawIndexedInstanced(a, b, d, e, f)); }
 void STDMETHODCALLTYPE hk_Dispatch(ID3D12GraphicsCommandList* c, UINT x, UINT y, UINT z) { D12_PASS(o_Dispatch(c, x, y, z)); Stat(c)->dispatches++; o_Dispatch(c, x, y, z); D12_MIRROR(c, Dispatch(x, y, z)); }
-void STDMETHODCALLTYPE hk_ExecInd(ID3D12GraphicsCommandList* c, ID3D12CommandSignature* s, UINT n, ID3D12Resource* a, UINT64 ao, ID3D12Resource* b, UINT64 bo) { D12_PASS(o_ExecInd(c, s, n, a, ao, b, bo)); Stat(c)->indirect++; D12HudBeforeDraw(c); o_ExecInd(c, s, n, a, ao, b, bo); if (!D12ShadowSkip(c)) D12_MIRROR(c, ExecuteIndirect(s, n, a, ao, b, bo)); }
+void STDMETHODCALLTYPE hk_ExecInd(ID3D12GraphicsCommandList* c, ID3D12CommandSignature* s, UINT n, ID3D12Resource* a, UINT64 ao, ID3D12Resource* b, UINT64 bo) { D12_PASS(o_ExecInd(c, s, n, a, ao, b, bo)); Stat(c)->indirect++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_ExecInd(c, s, n, a, ao, b, bo); if (!D12ShadowSkip(c)) D12_MIRROR(c, ExecuteIndirect(s, n, a, ao, b, bo)); }
 void STDMETHODCALLTYPE hk_Viewports(ID3D12GraphicsCommandList* c, UINT n, const D3D12_VIEWPORT* v) {
     D12_PASS(o_Viewports(c, n, v));
     if (n && v) { ListStat* s = Stat(c); uint32_t w = (uint32_t)v[0].Width, h = (uint32_t)v[0].Height; s->vpN++;
@@ -109,7 +110,7 @@ void STDMETHODCALLTYPE hk_OMSetRT(ID3D12GraphicsCommandList* c, UINT n, const D3
     D3D12_CPU_DESCRIPTOR_HANDLE sub{}; bool gameToo = false;
     const D3D12_CPU_DESCRIPTOR_HANDLE* rt2 = D12HudOnSetRT(c, n, rt, &sub, ds, &gameToo);   // UI layer: after the UI started, back-buffer binds go to the UI texture
     o_OMSetRT(c, n, gameToo ? rt2 : rt, single, ds);
-    D12ShadowOnSetRT(c, n, ds);
+    D12ShadowOnSetRT(c, n, ds); D12DepthOnSetRT(c, n, ds);
     {   // foveated rendering: on for colour targets of the scene's render size, off for everything else
         bool scene = false;
         if (g_config.fovRender > 0 && n >= 1 && rt) { UINT64 w = 0; UINT h = 0; unsigned rw = 0, rh = 0; if (D12RtvSize(rt[0], &w, &h)) { D12RenderSize(&rw, &rh); scene = rw && w == rw && h == rh && !(w == g_bbW && h == g_bbH); } }
@@ -120,7 +121,7 @@ void STDMETHODCALLTYPE hk_OMSetRT(ID3D12GraphicsCommandList* c, UINT n, const D3
 void STDMETHODCALLTYPE hk_CopyRes(ID3D12GraphicsCommandList* c, ID3D12Resource* d, ID3D12Resource* s) { D12_PASS(o_CopyRes(c, d, s)); Stat(c)->copies++; o_CopyRes(c, d, s); D12CopyNote(d, s); D12_MIRROR(c, CopyResource(d, s)); }
 HRESULT STDMETHODCALLTYPE hk_Close(ID3D12GraphicsCommandList* c) {
     if (t_d12Mirror) return o_Close(c);
-    D12ViewOnClose(c); D12HudOnClose(c); D12ShadowOnClose(c);
+    D12ViewOnClose(c); D12HudOnClose(c); D12ShadowOnClose(c); D12DepthOnClose(c);
     HRESULT hr = o_Close(c);
     D12MirrorOnClose(c);
     {   std::lock_guard<std::mutex> l(g_mu);
@@ -136,7 +137,7 @@ HRESULT STDMETHODCALLTYPE hk_Reset(ID3D12GraphicsCommandList* c, ID3D12CommandAl
     if (t_list == c) { t_list = nullptr; t_stat = nullptr; }
     { std::lock_guard<std::mutex> l(g_mu); g_open.erase(c); }
     { std::lock_guard<std::mutex> l(g_callMu); for (void* x : g_frameLists) if (x == c) { g_frameReset = true; break; } }
-    D12ViewOnReset(c); D12HudOnReset(c); D12VrsOnReset(c); D12HistOnReset(c);
+    D12ViewOnReset(c); D12HudOnReset(c); D12VrsOnReset(c); D12HistOnReset(c); D12DepthOnReset(c);
     HRESULT hr = o_Reset(c, a, p);
     if (SUCCEEDED(hr)) D12MirrorOnReset(c, p);
     return hr;
@@ -170,7 +171,7 @@ void STDMETHODCALLTYPE hk_ECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* 
     { std::lock_guard<std::mutex> l(g_tidMu); g_eclTid[GetCurrentThreadId()]++; }
     if (tr) LOGI("d12 trace: ExecuteCommandLists queue %p%s, %u lists, thread %lu", q, q == g_queue ? " (swapchain queue)" : "", n, GetCurrentThreadId());
     for (UINT i = 0; i < n; ++i) {
-        D12ViewOnExecute(lists[i]); D12HudOnExecute(lists[i]); D12HistOnExecute(lists[i]);
+        D12ViewOnExecute(lists[i]); D12HudOnExecute(lists[i]); D12HistOnExecute(lists[i]); D12DepthOnExecute(lists[i]);
         ListStat s; bool known = false;
         {   std::lock_guard<std::mutex> l(g_mu);
             auto it = g_closed.find(lists[i]);
@@ -361,6 +362,7 @@ void D12OnPresent(IDXGISwapChain* sc) {
     D12ViewPickFrame();            // this frame's camera, for the head-pose match in XrOnPresent
     { void D12SceneScan(); D12SceneScan(); }   // does another camera than the head-tracked one draw the scene? (dx12_scene.cpp)
     D12HistFrameEnd(g_dev, g_config.activeMode == Config::Native && !g_afr);
+    g_aerWanted = (g_config.activeMode == Config::Native && g_afr == 2) ? 1 : 0; D12DepthPick(g_dev);   // Fast AER: the frame's scene depth (dx12_depth.cpp)
     if (f == 1) CameraInstallLate();   // the engine's camera functions (same exe in both graphics modes)
     if ((f % 30) == 3) { D12HudBackBuffers(sc); D12TexDumpArm(); }
     D12VrsOnPresent();
@@ -407,6 +409,7 @@ void D12OnPresent(IDXGISwapChain* sc) {
              fr * 1000.0 / double(now - lastTick), ecl / fr, ls / fr, un / fr, dr / fr, di / fr, rt / fr, ng / fr, tids, open, closed);
         { char hr2[400]; D12HudReport(hr2, sizeof(hr2)); LOGI("%s", hr2); }
         { char sr[200]; D12ShadowReport(sr, sizeof(sr)); LOGI("%s", sr); }
+        { void FastAerReport(); D12DepthReport(); FastAerReport(); }
         { char vr[240]; D12VrsReport(vr, sizeof(vr)); LOGI("%s", vr); } fovdlss::Report();
         LOGI("d12 NGX: right-eye evaluates %.2f per frame (%llu failed)", s_eyeEval.exchange(0) / (fr > 0 ? fr : 1.0), (unsigned long long)s_eyeEvalFail.load());
         { char ht[2048]; HeadTrackReport(ht, sizeof(ht)); LOGI("  %s", ht); D12MirrorReport(ht, sizeof(ht)); LOGI("  %s", ht); }

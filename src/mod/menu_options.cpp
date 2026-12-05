@@ -106,20 +106,20 @@ void Register() {
     // The menu offers Flat and Native only. Mono (not release quality) still works when set by hand in
     // config.txt; it is then listed too, so opening the menu does not silently change the mode.
     g_modeStr = ModeStr(c.renderMode == Config::AER ? Config::Mono : c.renderMode);
-    if (g_modeStr == "Native" && g_afr) g_modeStr = "AFR";
+    if (g_modeStr == "Native" && g_afr) g_modeStr = g_afr == 2 ? "FastAER" : "AFR";
     const bool showMono = g_modeStr == "Mono";
-    std::vector<std::string> modes = showMono ? std::vector<std::string>{"Flat", "Mono", "Native", "AFR"} : std::vector<std::string>{"Flat", "Native", "AFR"};
+    std::vector<std::string> modes = showMono ? std::vector<std::string>{"Flat", "Mono", "Native", "FastAER", "AFR"} : std::vector<std::string>{"Flat", "Native", "FastAER", "AFR"};
     auto& mode = o.AddChoice("View", "RenderMode", "Render mode", &g_modeStr, modes,
-        "Flat: virtual screen. Native: both eyes rendered every frame. Alternate eye: one eye\nper frame - about twice the frame rate, but each eye is updated at half of it.",
+        "Flat: virtual screen. Native: both eyes rendered every frame.\nFast AER: one eye rendered per frame, the other rebuilt from it - both eyes new every\nframe at about the cost of one. Alternate eye: one eye per frame, the other keeps its\nlast picture.",
         [] {
             int m = g_modeStr == "Flat" ? Config::Flat : g_modeStr == "Mono" ? Config::Mono : Config::Native;
-            g_afr = g_modeStr == "AFR" ? 1 : 0;
+            g_afr = g_modeStr == "AFR" ? 1 : g_modeStr == "FastAER" ? 2 : 0;
             g_config.renderMode = m;
             g_config.activeMode = m;
             LOGI("menu: render mode -> %s", g_modeStr.c_str());
         });
-    mode.choiceLabels = showMono ? std::vector<std::string>{"Flat screen", "Mono (head-tracked)", "Native stereo", "Alternate eye (AFR)"}
-                                    : std::vector<std::string>{"Flat screen", "Native stereo", "Alternate eye (AFR)"};
+    mode.choiceLabels = showMono ? std::vector<std::string>{"Flat screen", "Mono (head-tracked)", "Native stereo", "Fast AER", "Alternate eye (AFR)"}
+                                    : std::vector<std::string>{"Flat screen", "Native stereo", "Fast AER", "Alternate eye (AFR)"};
 
     o.AddFloat("View", "WorldScale", "World scale", &c.worldScale, 0.05f, 10.0f, 0.05f, 2,
         "1 = real-world scale for head movement and eye separation.\nLarger values exaggerate depth and head movement.");
@@ -401,7 +401,7 @@ void MenuOnPresent(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
             fired = true;
             if (g_config.activeMode != Config::Flat) { backMode = g_config.activeMode; backAfr = g_afr; g_config.renderMode = g_config.activeMode = Config::Flat; g_afr = 0; }
             else { g_config.renderMode = g_config.activeMode = backMode; g_afr = backAfr; }
-            g_modeStr = g_config.activeMode == Config::Flat ? "Flat" : g_afr ? "AFR" : ModeStr(g_config.activeMode);   // (what the panel shows)
+            g_modeStr = g_config.activeMode == Config::Flat ? "Flat" : g_afr == 2 ? "FastAER" : g_afr ? "AFR" : ModeStr(g_config.activeMode);   // (what the panel shows)
             LOGI("pad: %s -> render mode %s", g_flatCombo == 1 ? "L3 + LT" : g_flatCombo == 2 ? "L3 + Start" : "R3 + Back", g_config.activeMode == Config::Flat ? "Flat" : g_afr ? "AFR" : ModeStr(g_config.activeMode));
         }
     }

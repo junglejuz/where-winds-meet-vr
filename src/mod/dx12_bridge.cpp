@@ -42,6 +42,7 @@ void StereoD12Patch(const uint8_t* data, size_t bytes, std::vector<uint8_t>& out
 void StereoD12PatchInPlace(uint8_t* buf, size_t bytes, uint64_t& rows); bool StereoD12Parallel(); void StereoD12Describe(char* buf, size_t size); bool D12FrameView(float cam[3], float vp[16]); void StereoD12TakeSig(uint32_t out[16]);
 void StereoD12End();
 
+void D12DepthOnCreateDSV(ID3D12Resource* r, SIZE_T handle); void D12DepthCopy(ID3D12GraphicsCommandList* l);
 extern int g_d12Test;
 extern unsigned g_bbW, g_bbH; void D12RenderSize(unsigned* w, unsigned* h);
 int g_d12Wait = 2;   // config D12Wait: when the render thread waits for the right-eye pass: 0 never (unsafe), 1 in Present, 2 at the game's next submit
@@ -93,6 +94,7 @@ bool EnsureDevice(ID3D12Device* d12) {
     return true;
 }
 
+ID3D11Device1* D12BridgeDev1Impl() { return g_bDev1; }
 void ReleaseRing() {
     for (int i = 0; i < kRing; ++i) { Rel(g_tex11[i]); Rel(g_tex12[i]); }
     g_w = g_h = 0;
@@ -242,6 +244,7 @@ int CopyBackBuffer(ID3D12CommandQueue* q, ID3D12Resource* bb, bool clearHud = fa
             } else { std::lock_guard<std::mutex> hl(g_hudMu); if (g_hudSet) g_list->ClearRenderTargetView(g_hudSet->rtv, z, 0, nullptr); }
         }
         g_list->CopyResource(g_tex12[k], bb);   // shared texture: COMMON -> COPY_DEST by promotion, decays after the list
+        if (clearHud) D12DepthCopy(g_list);   // Fast AER: this frame's scene depth (dx12_depth.cpp)
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         g_list->ResourceBarrier(1, &b);
         if (FAILED(g_list->Close())) break;
@@ -355,6 +358,7 @@ void PatchRegions(const std::vector<D12Region>& regs, const uint8_t* block, bool
 }
 } // namespace
 
+ID3D11Device1* D12BridgeDev1() { return D12BridgeDev1Impl(); }
 // Render thread, in the Present hook before the game's Present. Returns this frame's picture as a texture of the
 // bridge device (valid until the next call; do not keep references across resizes).
 bool D12BridgeFrame(IDXGISwapChain* sc, ID3D11Device** dev, ID3D11DeviceContext** ctx, ID3D11Texture2D** frame) {
@@ -672,6 +676,7 @@ typedef void(STDMETHODCALLTYPE* PFN_CreateDSV)(ID3D12Device*, ID3D12Resource*, c
 PFN_CreateDSV o_CreateDSV = nullptr;
 void STDMETHODCALLTYPE hk_CreateDSV(ID3D12Device* d, ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     o_CreateDSV(d, r, desc, h);
+    D12DepthOnCreateDSV(r, h.ptr);
     DsvInfo inf{}; if (r) { D3D12_RESOURCE_DESC rd = r->GetDesc(); inf.w = rd.Width; inf.h = rd.Height; }
     std::unique_lock<std::shared_mutex> l(g_dsvMu);
     if (r) g_dsvMap[h.ptr] = inf; else g_dsvMap.erase(h.ptr);

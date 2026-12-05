@@ -1,4 +1,4 @@
-WHERE WINDS MEET VR - tester build 0.10.34 (DirectX 12)
+WHERE WINDS MEET VR - tester build 0.10.35 (DirectX 12)
 ======================================================
 A VR mod for Where Winds Meet: real 3D for both eyes, head tracking, the game's HUD on a panel in front of you,
 DLSS. This is a TEST build. Please report what you see (section 7).
@@ -69,6 +69,10 @@ Ctrl + F11                                       save the last 30 seconds that w
 Settings worth knowing (panel, page "View"):
 - Render mode: Native (both eyes every frame), AFR (one eye per frame: about twice the frame rate, slight
   ghosting around characters), Flat (flat screen).
+- NEW, experimental - render mode "Fast AER": one eye is drawn per frame and the other is rebuilt from it, so both
+  eyes are new every frame at close to the frame rate of AFR. Native is still the default; switch in the panel
+  (View page) and switch back if it looks wrong. Look for: flicker at the edges of close things (characters,
+  weapons, grass), and hair or effects that seem to jump. Please report what you see.
 - Resolution scale: the first thing to lower when the frame rate is too low.
 - Foveated DLSS: DLSS on the centre of each eye only. About 15 % faster; the edge of the picture is softer.
 - World scale, sharpening, level horizon, DLSS model preset.
@@ -112,6 +116,7 @@ panel, page "View", and switch off "Flat screen for portrait scenes"; L3 + LT st
   (hanging in front of your face), use L3 + LT. If a cutscene jumps between flat screen and 3D, see section 5.
 - The first 20 seconds after loading into the world look washed out: the game's lighting warms up. Normal.
 - AFR mode: slight ghosting around moving characters.
+- Fast AER: new and not yet tried in a headset by us. Things without depth (some hair, particles, glows) can flicker.
 - Fog and light shafts can differ slightly between the eyes.
 - Do not change the resolution scale while a recording is running (the recorder can crash the game).
 - One freeze of the whole game during a cutscene has been seen once (build 0.10.21c). If it happens to you,
