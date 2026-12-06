@@ -28,7 +28,7 @@ namespace {
 
 struct Shadow {
     ID3D12GraphicsCommandList* list = nullptr; ID3D12GraphicsCommandList5* list5 = nullptr; ID3D12CommandAllocator* alloc = nullptr;
-    bool bad = false; bool closed = true; UINT64 doneVal = 0;   // closed: not recording (a fresh or recycled list is closed)   // may be reused once the fence has passed doneVal
+    bool bad = false; bool closed = true; bool needsClose = false; UINT64 doneVal = 0;   // closed: not recording (a fresh or recycled list is closed)   // may be reused once the fence has passed doneVal
 };
 std::atomic<bool> g_on{false};
 std::mutex g_mu;
@@ -46,22 +46,35 @@ std::atomic<uint64_t> s_created{0}, s_recorded{0}, s_noShadowLists{0}, s_staticL
 thread_local void* t_cl = nullptr; thread_local Shadow* t_sh = nullptr; thread_local uint64_t t_gen = 0;
 std::atomic<uint64_t> g_gen{1};   // bumped whenever g_cur changes: per-thread caches are checked against it
 
-Shadow* Acquire(ID3D12GraphicsCommandList* like) {   // g_mu held
-    UINT64 done = g_fence ? g_fence->GetCompletedValue() : ~0ull;
+// LOCK RULE (0.10.42): g_mu is never held across a call into D3D12. The driver takes its own lock inside such calls, and
+// it also calls hooked command-list methods itself while holding that lock (stall report of 0.10.41, user's PC: the game
+// -> GFSDK Aftermath -> driver -> ResourceBarrier -> this file's hook, waiting for g_mu; another thread held g_mu in
+// D12MirrorOnClose and waited inside the driver's Close) = every recording thread stuck, picture frozen with the sound
+// running on. Seen mid-play and (very likely the same) twice at 60 - 66 % of the world load.
+// So: lists are closed / created / released outside the lock; a shadow that goes back to the pool still open is closed
+// by the thread that takes it out again (needsClose), before its Reset.
+UINT64 FenceDone() { ID3D12Fence* f = nullptr; { std::lock_guard<std::mutex> l(g_mu); f = g_fence; } return f ? f->GetCompletedValue() : ~0ull; }
+Shadow* AcquirePooled(UINT64 done) {   // g_mu held; no D3D calls
     for (size_t i = 0; i < g_busy.size();) { if (g_busy[i]->doneVal <= done) { g_pool.push_back(g_busy[i]); g_busy.erase(g_busy.begin() + i); } else ++i; }
     if (!g_pool.empty()) { Shadow* s = g_pool.back(); g_pool.pop_back(); return s; }
-    if (!g_dev) { like->GetDevice(__uuidof(ID3D12Device), (void**)&g_dev); if (!g_dev) return nullptr; }
+    return nullptr;
+}
+Shadow* CreateShadow(ID3D12GraphicsCommandList* like) {   // g_mu NOT held
+    ID3D12Device* dev = nullptr;
+    { std::lock_guard<std::mutex> l(g_mu); dev = g_dev; }
+    if (!dev) { like->GetDevice(__uuidof(ID3D12Device), (void**)&dev); if (!dev) return nullptr;
+                std::lock_guard<std::mutex> l(g_mu); if (!g_dev) g_dev = dev; else { ID3D12Device* extra = dev; dev = g_dev; extra->Release(); } }
     Shadow* s = new Shadow();
     ++t_d12Mirror;
-    HRESULT hr = g_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&s->alloc);
-    if (SUCCEEDED(hr)) hr = g_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&s->list);
+    HRESULT hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&s->alloc);
+    if (SUCCEEDED(hr)) hr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&s->list);
     if (SUCCEEDED(hr) && s->list) { s->list->Close(); s->list->QueryInterface(__uuidof(ID3D12GraphicsCommandList5), (void**)&s->list5); }
     --t_d12Mirror;
     if (FAILED(hr) || !s->list || !s->list5) { LOGE("d12 mirror: could not create a shadow list (0x%08lx, list5 %p)", hr, (void*)s->list5); delete s; return nullptr; }
-    s_created++;
+    s->closed = true; s_created++;
     return s;
 }
-void Recycle(Shadow* s, UINT64 doneVal) { if (!s->closed) { ++t_d12Mirror; s->list->Close(); --t_d12Mirror; } s->closed = true; s->doneVal = doneVal; if (doneVal) g_busy.push_back(s); else g_pool.push_back(s); }   // g_mu held
+void Recycle(Shadow* s, UINT64 doneVal) { if (!s->closed) s->needsClose = true; s->closed = true; s->doneVal = doneVal; if (doneVal) g_busy.push_back(s); else g_pool.push_back(s); }   // g_mu held; no D3D calls
 
 // ---- twins of the game's constant buffers ---------------------------------------------------------------------
 struct Twin { UINT64 va, size; const uint8_t* gameCpu; ID3D12Resource* res; uint8_t* cpu; UINT64 twinVa; };
@@ -138,27 +151,33 @@ ID3D12GraphicsCommandList5* D12Shadow(ID3D12GraphicsCommandList* cl) {
 
 void D12MirrorOnReset(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso) {
     Shadow* s = nullptr;
+    const bool want = g_on.load() && cl->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const UINT64 done = want ? FenceDone() : 0;
     {   std::lock_guard<std::mutex> l(g_mu);
         g_everReset[cl] = true;
         auto it = g_cur.find(cl);
         if (it != g_cur.end()) { Recycle(it->second, 0); s_discarded++; g_cur.erase(it); }   // recorded but never executed
-        if (g_on.load() && cl->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) { s = Acquire(cl); if (s) g_cur[cl] = s; }
+        if (want) { s = AcquirePooled(done); if (s) g_cur[cl] = s; }
         g_gen.fetch_add(1, std::memory_order_release);
     }
-    if (s) { ++t_d12Mirror; HRESULT h1 = s->alloc->Reset(); HRESULT h2 = s->list->Reset(s->alloc, pso); --t_d12Mirror; s->closed = false; s->bad = FAILED(h1) || FAILED(h2); s_recorded++;
-        if (s->bad) { static int n = 0; if (n++ < 20) LOGE("d12 mirror: Reset of a shadow list failed (allocator 0x%08lx, list 0x%08lx)", h1, h2); } }
+    if (want && !s) { s = CreateShadow(cl); if (s) { std::lock_guard<std::mutex> l(g_mu); g_cur[cl] = s; g_gen.fetch_add(1, std::memory_order_release); } }
+    if (s) { ++t_d12Mirror; if (s->needsClose) { s->list->Close(); s->needsClose = false; }
+        HRESULT h1 = s->alloc->Reset(); HRESULT h2 = s->list->Reset(s->alloc, pso); --t_d12Mirror; s->bad = FAILED(h1) || FAILED(h2); s->closed = false; s_recorded++;
+        g_gen.fetch_add(1, std::memory_order_release);
+        if (s->bad) { static std::atomic<int> n{0}; if (n++ < 20) LOGE("d12 mirror: Reset of a shadow list failed (allocator 0x%08lx, list 0x%08lx)", h1, h2); } }
 }
 
 void D12MirrorOnClose(ID3D12GraphicsCommandList* cl) {
-    std::lock_guard<std::mutex> l(g_mu);
-    auto it = g_cur.find(cl);
-    if (it == g_cur.end() || it->second->closed) return;
-    ++t_d12Mirror; HRESULT hr = it->second->list->Close(); --t_d12Mirror;
-    it->second->closed = true;
-    if (FAILED(hr)) { it->second->bad = true; static int n = 0; if (n++ < 20) LOGE("d12 mirror: Close of a shadow list failed (0x%08lx) - its frame gets no right eye", hr); }
-    g_gen.fetch_add(1, std::memory_order_release);
+    Shadow* s = nullptr;
+    {   std::lock_guard<std::mutex> l(g_mu);
+        auto it = g_cur.find(cl);
+        if (it == g_cur.end() || it->second->closed) return;
+        s = it->second; s->closed = true;   // from here on nothing is mirrored into it (D12Shadow); the Close itself runs outside the lock
+        g_gen.fetch_add(1, std::memory_order_release);
+    }
+    ++t_d12Mirror; HRESULT hr = s->list->Close(); --t_d12Mirror;
+    if (FAILED(hr)) { s->bad = true; static std::atomic<int> n{0}; if (n++ < 20) LOGE("d12 mirror: Close of a shadow list failed (0x%08lx) - its frame gets no right eye", hr); }
 }
-
 void D12MirrorNewFrame() { g_newFrame = true; }
 // The game's frame queue changed (off-screen wrapper follow, dx12_bridge.cpp): the lists collected so far ran on the OLD
 // queue - possibly the swap chain's, with copies into its buffers - and must not be replayed on the new one (session 3:
@@ -166,9 +185,10 @@ void D12MirrorNewFrame() { g_newFrame = true; }
 void D12MirrorDiscardFrame() { std::lock_guard<std::mutex> l(g_mu); g_callsBroken = true; }
 
 void D12MirrorOnExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists, bool swapchainQueue) {
+    std::vector<ID3D12CommandList*> drop; struct Dropper { std::vector<ID3D12CommandList*>& v; ~Dropper() { for (auto* x : v) x->Release(); } } dropper{drop};   // released after the lock (declared first)
     std::lock_guard<std::mutex> l(g_mu);
     if (swapchainQueue && g_newFrame.exchange(false)) {
-        for (auto& c : g_calls) for (size_t k = 0; k < c.shadows.size(); ++k) { if (c.shadows[k]) Recycle(c.shadows[k], 0); else c.lists[k]->Release(); }
+        for (auto& c : g_calls) for (size_t k = 0; k < c.shadows.size(); ++k) { if (c.shadows[k]) Recycle(c.shadows[k], 0); else drop.push_back(c.lists[k]); }
         g_calls.clear(); g_callsBroken = false;
     }
     if (swapchainQueue) { if (g_calls.empty()) g_callsQueue = q; else if (g_callsQueue != q) g_callsBroken = true; }
@@ -205,12 +225,14 @@ bool D12MirrorTakeFrame(std::vector<std::vector<ID3D12CommandList*>>& calls) {
 }
 
 void D12MirrorFrameDone(ID3D12Fence* fence, UINT64 value) {
-    std::lock_guard<std::mutex> l(g_mu);
-    if (fence && !g_fence) { g_fence = fence; g_fence->AddRef(); }
-    for (Shadow* s : g_taken) Recycle(s, fence ? value : 0);
-    g_taken.clear();
-    for (auto* l2 : g_takenStatic) l2->Release();
-    g_takenStatic.clear();
+    std::vector<ID3D12CommandList*> drop;
+    {   std::lock_guard<std::mutex> l(g_mu);
+        if (fence && !g_fence) { g_fence = fence; g_fence->AddRef(); }
+        for (Shadow* s : g_taken) Recycle(s, fence ? value : 0);
+        g_taken.clear();
+        drop.swap(g_takenStatic);
+    }
+    for (auto* l2 : drop) l2->Release();   // outside the lock
 }
 
 void D12MirrorReport(char* buf, size_t size) {

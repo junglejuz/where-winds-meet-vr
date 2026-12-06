@@ -295,6 +295,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "SymmetricFov")) { extern int g_symmetricFov; g_symmetricFov = iv; }
         else if (EqNoCase(key, "FastAerDebug")) { extern int g_aerDebug; g_aerDebug = iv; }
         else if (EqNoCase(key, "FastAerSeamless")) { extern int g_aerSeamless; g_aerSeamless = iv; }
+        else if (EqNoCase(key, "FrameCap")) { extern int g_frameCap; g_frameCap = iv; }   // alternate-eye modes: 1 = headset refresh rate, 0 = off, N = N fps
         else if (EqNoCase(key, "DlssPerEye")) { extern int g_dlssPerEye; g_dlssPerEye = iv; }
         else if (EqNoCase(key, "FastAerHistory")) { extern int g_aerHistory; g_aerHistory = iv; }
         else if (EqNoCase(key, "FastAerGapReach")) { extern float g_aerReach; g_aerReach = (float)atof(val.c_str()); }

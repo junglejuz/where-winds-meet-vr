@@ -48,7 +48,7 @@
 #include "vrkit_record.h"
 #include "vrkit_pose_replay.h"
 #include <string>
-namespace so6vr { void StallCheck(); }   // stall.cpp
+namespace so6vr { void StallCheck(); std::atomic<long long> g_minPeriod{0}; double XrNativePeriodMs() { return double(g_minPeriod.load()) / 1e6; } }   // stall.cpp
 namespace so6vr {
 std::atomic<uint64_t> s_d12Afr[2];
 extern int g_afr; static bool g_aerDumpNow = false;
@@ -357,6 +357,10 @@ bool CreateXrDevice(const LUID& luidIn, D3D_FEATURE_LEVEL minLevel) {
     if (got < minLevel) LOGW("XR device feature level %x below runtime minimum %x", got, minLevel);
     g_xrDevice->QueryInterface(__uuidof(ID3D11Device1), (void**)&g_xrDevice1);
     LOGI("XR thread D3D11 device created (feature level %x)", got);
+    {   // the headset thread's GPU work ahead of the game's where the scheduler allows it (it is small and must not wait)
+        IDXGIDevice* xd = nullptr;
+        if (SUCCEEDED(g_xrDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd)) && xd) { HRESULT ph = xd->SetGPUThreadPriority(7); LOGI("XR thread device: GPU thread priority 7 -> 0x%08lx", ph); xd->Release(); }
+    }
     g_reproj.Init(g_xrDevice);
     return g_xrDevice1 != nullptr;
 }
@@ -884,6 +888,7 @@ void SubmitOneFrame() {
     UpdateGaze(fs.predictedDisplayTime);
     if (fs.predictedDisplayPeriod > 0) {
         XrDuration prev = g_displayPeriod.exchange(fs.predictedDisplayPeriod);
+        { XrDuration m = g_minPeriod.load(); if (!m || fs.predictedDisplayPeriod < m) g_minPeriod.store(fs.predictedDisplayPeriod); }   // the headset's own rate (the runtime reports half of it while it throttles)
         static bool logged = false;
         if (!logged || std::llabs(prev - fs.predictedDisplayPeriod) > 200000) {
             LOGI("headset refresh: %.1f Hz (display period %.3f ms)", 1e9 / double(fs.predictedDisplayPeriod),

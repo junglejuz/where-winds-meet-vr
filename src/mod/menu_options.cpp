@@ -24,7 +24,7 @@ namespace vrkit { namespace record { void RegisterMenuPage(const char* page, con
 #include "mod_paths.h"
 namespace fovdlss { extern int g_camMv; }
 namespace so6vr {
-extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix;   // fast_aer.cpp, dx12_probe.cpp
+extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix, g_frameCap;   // fast_aer.cpp, dx12_probe.cpp
 int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
 bool D12WrapActive();   // dx12_bridge.cpp: the game draws off-screen behind a wrapper and the mod follows it
 extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
@@ -275,6 +275,8 @@ void Register() {
                 "Seconds between performance lines in wwmvr.log (0 = off).");
             { vrkit::Options::Get().AddInt(page, "FastAerSeamless", "Stereo Rebuild: seamless infill edges", &g_aerSeamless, 0, 1, 1,
                 "1 = the seamless-edges pass (thin objects are not doubled, no outline where the rebuilt\narea meets the real picture). 0 = off, to compare.");
+              vrkit::Options::Get().AddInt(page, "FrameCap", "AFR / Stereo Rebuild: cap game to headset rate", &g_frameCap, 0, 1, 1,
+                "1 = the game is held to the headset's refresh rate in these modes, so the GPU keeps room\nfor the headset's own frames (smoother; fpsVR shows the full rate). 0 = the game runs free.");
               vrkit::Options::Get().AddInt(page, "DlssPerEye", "AFR / Stereo Rebuild: DLSS history per eye", &g_dlssPerEye, 0, 1, 1,
                 "1 = each eye has its own DLSS instance and its motion vectors point into that eye's own\nlast frame. 0 = one shared instance with the game's vectors, to compare.");
               vrkit::Options::Get().AddInt(page, "RightEyeMotionFix", "Native: right-eye DLSS motion fix", &fovdlss::g_camMv, 0, 4, 2,

@@ -609,11 +609,14 @@ void D12WrapNoteCopy(ID3D12Resource* d, ID3D12Resource* s) {
     if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sd.Width != dd.Width || sd.Height != dd.Height) return;
     s_copyIn++;
     { std::shared_lock<std::shared_mutex> l(g_wrapMu); for (auto* x : g_wrapBbs) if (x == s) return; }
-    std::unique_lock<std::shared_mutex> l(g_wrapMu);
-    for (auto* x : g_wrapBbs) if (x == s) return;
-    if (g_wrapBbs.size() >= 8) { g_wrapBbs.front()->Release(); g_wrapBbs.erase(g_wrapBbs.begin()); }
-    s->AddRef(); g_wrapBbs.push_back(s);
-    LOGI("d12 wrapper: %p (%llux%u format %d) is copied into the real back buffer %p - a buffer the game draws into (%zu known)", (void*)s, (unsigned long long)sd.Width, sd.Height, (int)sd.Format, (void*)d, g_wrapBbs.size());
+    ID3D12Resource* gone = nullptr; size_t known = 0;
+    {   std::unique_lock<std::shared_mutex> l(g_wrapMu);
+        for (auto* x : g_wrapBbs) if (x == s) return;
+        if (g_wrapBbs.size() >= 8) { gone = g_wrapBbs.front(); g_wrapBbs.erase(g_wrapBbs.begin()); }
+        s->AddRef(); g_wrapBbs.push_back(s); known = g_wrapBbs.size();
+    }
+    if (gone) gone->Release();   // outside the lock (lock rule, dx12_mirror.cpp)
+    LOGI("d12 wrapper: %p (%llux%u format %d) is copied into the real back buffer %p - a buffer the game draws into (%zu known)", (void*)s, (unsigned long long)sd.Width, sd.Height, (int)sd.Format, (void*)d, known);
 }
 void D12WrapNoteOpener(void* cl, ID3D12Resource* r) { std::lock_guard<std::mutex> l(g_olMu); if (g_openerLists.size() > 256) g_openerLists.clear(); g_openerLists[cl] = r; }
 // From ExecuteCommandLists, for every list: an opener list tells this frame's buffer and the game's queue.
