@@ -24,6 +24,7 @@ namespace so6vr {
 struct D12Region { uint8_t* cpu; size_t bytes; uint8_t* data; };
 void D12ViewFrameRegions(std::vector<D12Region>& out);
 bool HeadGameCamera(float pos[3]);   // wwm_head.cpp: where the game has the tracked camera (without the head)
+void D12StreamCopy(uint8_t* dst, const uint8_t* src, size_t n);   // dx12_bridge.cpp: streaming loads (upload memory is write-combined)
 extern int g_camLockFlat;            // config CameraLockedFlat
 
 namespace {
@@ -36,13 +37,19 @@ bool D12SceneOtherCamera() { return s_other.load(std::memory_order_relaxed); }
 void D12SceneScan() {
     static uint64_t frame = 0; static int score = 0; static uint64_t sScans = 0, sTrue = 0; static int lastMain = 0, lastOther = 0; static float lastP[3] = {};
     if (!g_camLockFlat || !HeadTrackedMode()) { if (s_other.exchange(false)) LOGI("scene: flat screen for scenes of another camera switched off"); score = 0; return; }
-    if (++frame & 1) return;
+    // How often: every 2nd frame while another camera has the scene, every 4th otherwise (0.10.40). The scan cost the
+    // alternate-eye modes half their frame rate on the user's PC from 0.10.21d on (90 -> 35 fps, CPU and GPU idle):
+    // without the two-pass mode's snapshots the regions were read out of write-combined upload memory with ordinary
+    // loads - the trap of stage 4 again. They are now read with streaming loads, like the snapshots.
+    ++frame; if (frame % (s_other.load(std::memory_order_relaxed) ? 2 : 4)) return;
+    LARGE_INTEGER q0; QueryPerformanceCounter(&q0); static double sMs = 0, sMsMax = 0; static uint64_t sBytes = 0, sDirect = 0;
     float tc[3]; if (!HeadGameCamera(tc)) return;
     std::vector<D12Region> regs; D12ViewFrameRegions(regs);
     Bucket b[48]; int nb = 0; static std::vector<uint8_t> tmp;
     for (auto& r : regs) {
         const float* f = (const float*)r.data; size_t n = r.bytes / 16;
-        if (!f) { if (r.bytes > (4u << 20)) continue; tmp.resize(r.bytes); if (!SafeRead(tmp.data(), r.cpu, r.bytes)) continue; f = (const float*)tmp.data(); }
+        if (!f) { if (r.bytes > (4u << 20) || (uintptr_t(r.cpu) & 15)) continue; tmp.resize((r.bytes + 63) & ~size_t(63)); D12StreamCopy(tmp.data(), r.cpu, r.bytes & ~size_t(15)); f = (const float*)tmp.data(); sDirect += r.bytes; }
+        sBytes += r.bytes;
         for (size_t i = 0; i + 4 <= n; ++i) {
             const float* g2 = f + (i + 2) * 4;
             if (!(g2[3] > 1e-4f && g2[3] <= 1.0f) || fabsf(g2[0]) > 1e-2f || fabsf(g2[1]) > 1e-2f || fabsf(g2[2]) > 1e-2f) continue;
@@ -110,6 +117,7 @@ void D12SceneScan() {
     const bool yes = viewOther || (s_other.load() ? (otherN >= 30 && 2 * otherN >= mainN) : (otherN >= 60 && otherN >= 2 * mainN));
     if (viewOther && oi < 0) { memcpy(lastP, vc, 12); }
     sScans++; if (yes) sTrue++;
+    { LARGE_INTEGER q1, qf; QueryPerformanceCounter(&q1); QueryPerformanceFrequency(&qf); const double ms = double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(qf.QuadPart); sMs += ms; if (ms > sMsMax) sMsMax = ms; }
     lastMain = mainN; lastOther = otherN; if (oi >= 0) memcpy(lastP, b[oi].p, 12);
     // Leaving needs better evidence than entering. In the wardrobe (user's log of 0.10.22) a third of the frames
     // carry no matrices of the portrait camera at all (the menu presents faster than it draws the scene, and more so
@@ -132,6 +140,8 @@ void D12SceneScan() {
         LOGI("scene: the head-tracked camera draws the scene again (%d matrices, largest other camera %d): head tracking", mainN, otherN);
     }
     static DWORD t0 = 0; const DWORD t = GetTickCount();
-    if (t - t0 >= 5000) { t0 = t; LOGI("scene check: %llu frames looked at, another camera ahead in %llu | now: tracked camera %d matrices, largest other %d at (%.2f %.2f %.2f), %d directions, flat %d", (unsigned long long)sScans, (unsigned long long)sTrue, lastMain, lastOther, lastP[0], lastP[1], lastP[2], nb, (int)s_other.load()); sScans = sTrue = 0; }
+    if (t - t0 >= 5000) { t0 = t; LOGI("scene check: %llu frames looked at, another camera ahead in %llu | now: tracked camera %d matrices, largest other %d at (%.2f %.2f %.2f), %d directions, flat %d", (unsigned long long)sScans, (unsigned long long)sTrue, lastMain, lastOther, lastP[0], lastP[1], lastP[2], nb, (int)s_other.load());
+        LOGI("scene check cost: %.2f ms per look (longest %.2f ms), %.0f KB of constants per look, %.0f KB of them read from upload memory", sScans ? sMs / sScans : 0.0, sMsMax, sScans ? sBytes / 1024.0 / sScans : 0.0, sScans ? sDirect / 1024.0 / sScans : 0.0);
+        sScans = sTrue = 0; sMs = sMsMax = 0; sBytes = sDirect = 0; }
 }
 } // namespace so6vr
