@@ -1233,6 +1233,16 @@ void XrOnPresent(IDXGISwapChain* sc) {
         { static uint64_t n = 0; if ((++n % 20) == 9) { std::wstring p = ModDir() + L"\\dump.now"; if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) { DeleteFileW(p.c_str());
             g_aerDumpNow = true;
             if (afrHud) { DumpEyeBmp(g_gameContext, afrHud, (ModDir() + L"\\eye_hud.bmp").c_str(), false); DumpEyeBmp(g_gameContext, afrHud, (ModDir() + L"\\eye_hud_alpha.bmp").c_str(), true); } } } }
+        {   // frame spacing per drawn eye (are the two eyes' frames equally long?)
+            static LARGE_INTEGER last{}; static double sum[2] = {}, mx[2] = {}; static int n[2] = {}; static ULONGLONG rep = 0;
+            LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f);
+            if (last.QuadPart) { const double ms = double(t.QuadPart - last.QuadPart) * 1000.0 / double(f.QuadPart); if (ms < 1000) { sum[E] += ms; n[E]++; if (ms > mx[E]) mx[E] = ms; } }
+            last = t;
+            if (now - rep > 5000) { rep = now;
+                if (n[0] + n[1]) LOGI("d12 stereo: alternate-eye frame spacing - a left-eye frame comes %.1f ms after the frame before (max %.1f, %d frames), a right-eye frame %.1f ms (max %.1f, %d frames)",
+                                      n[0] ? sum[0] / n[0] : 0.0, mx[0], n[0], n[1] ? sum[1] / n[1] : 0.0, mx[1], n[1]);
+                sum[0] = sum[1] = mx[0] = mx[1] = 0; n[0] = n[1] = 0; }
+        }
         // Fast AER: the eye that was not drawn is rebuilt from this frame's picture and depth (fast_aer.cpp); both eyes
         // then show this frame's moment and go out with this frame's poses. Without it (no depth, no view): plain AFR.
         ID3D11Texture2D* pubEye[2] = { eye[0], eye[1] };

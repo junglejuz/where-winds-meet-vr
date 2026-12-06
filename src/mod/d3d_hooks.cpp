@@ -246,10 +246,34 @@ void PresentReport(char* buf, size_t size) {
     snprintf(buf, size, "present: %llu ok, %llu other (last 0x%08lx), %llu test presents", (unsigned long long)s_presOk.exchange(0),
              (unsigned long long)s_presOther.exchange(0), (unsigned long)s_presLastHr.load(), (unsigned long long)s_presTest.exchange(0));
 }
+// Where a frame's time goes on the render thread: the game's part (from the end of one Present to the start of the
+// next), the mod's work in the Present hook, and the system's own Present (which waits when the window is synced to the
+// monitor or the present queue is full). Logged every 5 s.
+struct PresentPhases {
+    LARGE_INTEGER lastEnd{}; double game = 0, mod = 0, sys = 0, gameMax = 0, modMax = 0, sysMax = 0; int n = 0, slow = 0; ULONGLONG rep = 0; UINT sync = 0, flags = 0;
+    static double Ms(const LARGE_INTEGER& a, const LARGE_INTEGER& b) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return double(b.QuadPart - a.QuadPart) * 1000.0 / double(f.QuadPart); }
+    void Frame(const LARGE_INTEGER& t0, const LARGE_INTEGER& t1, const LARGE_INTEGER& t2, UINT sy, UINT fl) {
+        if (lastEnd.QuadPart) {
+            const double g = Ms(lastEnd, t0), m = Ms(t0, t1), y = Ms(t1, t2);
+            if (g < 2000) { game += g; mod += m; sys += y; n++; if (g > gameMax) gameMax = g; if (m > modMax) modMax = m; if (y > sysMax) sysMax = y;
+                            if (n > 8 && g + m + y > 1.6 * (game + mod + sys) / n) slow++; }
+        }
+        lastEnd = t2; sync = sy; flags = fl;
+        const ULONGLONG now = GetTickCount64();
+        if (now - rep > 5000 && n) { rep = now;
+            LOGI("frame time on the render thread: %.1f ms = %.1f game (max %.1f) + %.1f mod's Present work (max %.1f) + %.1f system Present (max %.1f) | %d frames, %d much longer than the average | Present sync interval %u, flags 0x%x",
+                 (game + mod + sys) / n, game / n, gameMax, mod / n, modMax, sys / n, sysMax, n, slow, sync, flags);
+            game = mod = sys = gameMax = modMax = sysMax = 0; n = slow = 0; }
+    }
+};
+static PresentPhases g_phases;
 HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     bool outer = t_inPresent++ == 0 && !(flags & DXGI_PRESENT_TEST);
+    LARGE_INTEGER pt0, pt1, pt2; QueryPerformanceCounter(&pt0);
     if (outer) { OnPresent(sc, sync, flags); StereoOnPresent(sc); XrOnPresent(sc); }
+    QueryPerformanceCounter(&pt1);
     HRESULT hr = o_Present(sc, sync, flags);
+    QueryPerformanceCounter(&pt2); if (outer) g_phases.Frame(pt0, pt1, pt2, sync, flags);
     NoteAdapter(sc);
     NotePresentResult(sc, flags, hr);
     if (outer) StereoAfterPresent(sc);
@@ -259,8 +283,11 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) 
 
 HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
     bool outer = t_inPresent++ == 0 && !(flags & DXGI_PRESENT_TEST);
+    LARGE_INTEGER pt0, pt1, pt2; QueryPerformanceCounter(&pt0);
     if (outer) { OnPresent(sc, sync, flags); StereoOnPresent(sc); XrOnPresent(sc); }
+    QueryPerformanceCounter(&pt1);
     HRESULT hr = o_Present1(sc, sync, flags, p);
+    QueryPerformanceCounter(&pt2); if (outer) g_phases.Frame(pt0, pt1, pt2, sync, flags);
     NoteAdapter(sc);
     NotePresentResult(sc, flags, hr);
     if (outer) StereoAfterPresent(sc);
