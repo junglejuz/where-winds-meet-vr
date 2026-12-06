@@ -26,6 +26,7 @@ namespace fovdlss { extern int g_camMv; }
 namespace so6vr {
 extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix;   // fast_aer.cpp, dx12_probe.cpp
 int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
+bool D12WrapActive();   // dx12_bridge.cpp: the game draws off-screen behind a wrapper and the mod follows it
 extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
 
 // Things that wait on the desktop where the headset does not show them. The game's login is a window of NetEase's
@@ -427,12 +428,22 @@ void MenuOnPresent(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
         else snprintf(t, sizeof(t), "%dx%d", gw, gh);
         g_actualText = t; }
     DesktopNoticeTick();
-    {   // once, a few frames in: is HAGS on? Then the first page of the panel says so in red.
-        static int hagsDone = 0;
-        if (hagsDone < 120 && ++hagsDone == 120) {
-            const int st = HagsState();
-            if (st == 1 || g_config.debugHags == 1)
-                vrkit::menu::core::SetBanner("WARNING: Hardware-accelerated GPU scheduling (HAGS) is detected as ENABLED in Windows. It has caused problems with stereoscopy (no 3D depth) and HUD visibility, and should be turned off if you see such issues: Windows Settings > System > Display > Graphics > Default graphics settings, then restart the PC.");
+    {   // Is HAGS on? Then the first page of the panel says so in red - unless the mod follows the buffers the game draws
+        // into behind the frame-generation plugin (dx12_bridge.cpp, FollowWrapperBuffers): that is the case that works.
+        // The follow starts in the world (loading screens copy nothing), so the warning waits 90 s for it and goes
+        // away when it starts. Looked at every 2 s.
+        static int st = -2; static ULONGLONG t0 = 0, last = 0; static int shown = -1; static bool everFollowed = false;
+        const ULONGLONG now = GetTickCount64(); if (!t0) t0 = now;
+        if (now - t0 > 3000 && now - last >= 2000) {
+            last = now; if (st == -2) st = HagsState();
+            const bool follow = D12WrapActive(); if (follow) everFollowed = true;
+            const bool hags = st == 1 || g_config.debugHags == 1;
+            const int want = (hags && !follow && (now - t0 > 90000 || everFollowed)) ? 1 : 0;
+            if (want != shown) {
+                shown = want;
+                vrkit::menu::core::SetBanner(want ? "WARNING: Hardware-accelerated GPU scheduling (HAGS) is ENABLED in Windows and the mod could not adapt to it here. This has caused missing 3D depth and a missing HUD. If you see that, turn HAGS off: Windows Settings > System > Display > Graphics > Default graphics settings, then restart the PC." : "");
+                if (hags) LOGI("HAGS is on: %s", want ? "the buffers behind the frame-generation plugin are not followed - warning on the panel" : "the mod follows the game's off-screen buffers - no warning");
+            }
         }
     }
     {   // the aim combo (LT + RT held; short taps and trigger bounce do nothing): far HUD (xr_runtime.cpp) and head aim (wwm_head.cpp)
