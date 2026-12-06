@@ -24,6 +24,7 @@
 #include "mod_paths.h"
 #include "config.h"
 #include <string>
+#include "fovdlss.h"
 
 namespace so6vr {
 
@@ -464,6 +465,13 @@ bool D12StereoRight(IDXGISwapChain* sc, const HeadFrame& hf, ID3D11Texture2D** r
     // 1. the right eye's constants into the twins of the game's buffers (the shadow lists bind those)
     uint64_t rows = 0, bytes = 0, missed = 0;
     static DWORD s_said = 0; const bool say = GetTickCount() - s_said >= 5000; if (say) s_said = GetTickCount();
+    {   // right-eye motion vectors: this frame's matrices for the passes recorded on the shadow lists (dx12_fovdlss.cpp)
+        bool StereoD12RightReproj(double M[16]); bool StereoD12LeftMats(double RL[16], double ML[16]);
+        double M[16], RL[16], ML[16];
+        const bool okM = StereoD12RightReproj(M);
+        const bool okL = okM && ::fovdlss::g_camMv == 4 && StereoD12LeftMats(RL, ML);
+        ::fovdlss::CamMvFrame(okM ? M : nullptr, okL ? RL : nullptr, okL ? ML : nullptr);
+    }
     for (auto& r : regs) bytes += r.bytes;
     {   // test hook "d12const.now": this frame's constants as the game wrote them (before the right-eye patch) -> d12const_N.bin
         static uint64_t chk = 0; static int nDump = 0;
@@ -809,6 +817,11 @@ bool D12ShadowSkipClear(D3D12_CPU_DESCRIPTOR_HANDLE h) { if (!g_skipShadows || !
 void D12ShadowOnClose(void* cl) { if (t_sk.cl == cl) t_sk = SkipList{}; }
 void D12ShadowReport(char* buf, size_t size) { snprintf(buf, size, "d12 shadows once: %llu draws and %llu clears left out of the right-eye lists", (unsigned long long)s_skipDraws.exchange(0), (unsigned long long)s_skipClears.exchange(0)); }
 
+// Texture + format behind a render-target descriptor (grass map, dx12_probe.cpp).
+bool D12RtvInfo(D3D12_CPU_DESCRIPTOR_HANDLE h, void** res, unsigned* fmt, UINT64* w, UINT* ht) {
+    std::shared_lock<std::shared_mutex> l(g_rtvMu); auto it = g_rtvMap.find(h.ptr); if (it == g_rtvMap.end()) return false;
+    *res = it->second.res; *fmt = (unsigned)it->second.fmt; *w = it->second.w; *ht = it->second.h; return true;
+}
 // Size of the texture behind a render-target descriptor (0 if unknown).
 bool D12RtvSize(D3D12_CPU_DESCRIPTOR_HANDLE h, UINT64* w, UINT* ht) {
     std::shared_lock<std::shared_mutex> l(g_rtvMu); auto it = g_rtvMap.find(h.ptr); if (it == g_rtvMap.end()) return false; *w = it->second.w; *ht = it->second.h; return true;

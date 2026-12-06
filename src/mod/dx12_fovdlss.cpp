@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include "fovdlss.h"
 #include "log.h"   // the mod's logger (LOGI / LOGW / LOGE)
 
@@ -46,6 +47,7 @@ static unsigned GetUI(const NgxParam* p, const char* n, unsigned def = 0) {
     int i = 0; if (p && Ok(p->Get(n, &i))) return (unsigned)i;
     return def;
 }
+static float GetF(const NgxParam* p, const char* n) { float v = 0; if (p && Ok(p->Get(n, &v))) return v; return 0.0f; }
 static bool Has(const NgxParam* p, const char* n) { unsigned v; return p && Ok(p->Get(n, &v)); }
 
 typedef unsigned(__cdecl* PFN_Create)(ID3D12GraphicsCommandList*, unsigned, NgxParam*, NgxHandle**);
@@ -358,6 +360,315 @@ static bool MvShift(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, ID3D12Re
     return ok;
 }
 
+// ---- CAMMV: the right eye's motion vectors from depth and the right eye's own previous camera (AKN DLSS D1m "CAMMV",
+// VR_ESSENTIALS §9). The right eye's evaluate is RECORDED on the shadow list while the game records its frame, but the
+// right eye's camera of that frame is only known at Present (right-eye set-up): the dispatch reads its matrix from an
+// upload-heap slot that CamMvFrame() fills at Present, before the shadow lists run.
+// Why: the right eye is the left eye's frame replayed with a moved camera, so the game's motion vectors (made for the left
+// eye) give the right eye's DLSS a false eye-offset motion = smear in the right eye. Modes (config RightEyeMotionFix):
+// 0 off (the game's vectors), 1 measure only, 2 camera motion only (no smear, but wind / character motion is lost),
+// 4 (default) the right eye's own camera motion + the LEFT eye's object motion at the same world point.
+int g_camMv = 4; int g_camMvJitter = 1;
+static const char* kCamHlsl = R"(
+Texture2D<float> depth : register(t0);
+Texture2D<float2> gmv : register(t1);
+Texture2D<float4> ltex : register(t2);   // LEFTOBJ (mode 4): the left eye's game motion vectors (xy) + depth (z), copied at its evaluate
+RWTexture2D<float2> outmv : register(u0);
+RWByteAddressBuffer st : register(u1);
+cbuffer C : register(b0) { row_major float4x4 M; float W, H, sx, sy; float jx, jy; uint mode, slot; uint valid, valid2, lvalid, p3; row_major float4x4 M2; row_major float4x4 M3; };
+float2 CamMv(float4x4 m, float2 ndc, float d, float2 fallback) {
+    float4 p = mul(m, float4(ndc, d, 1));
+    if (p.w <= 1e-6) return fallback;
+    float2 pn = p.xy / p.w;
+    return (float2((pn.x - ndc.x) * 0.5 * W, -(pn.y - ndc.y) * 0.5 * H) - float2(jx, jy)) / float2(sx, sy);
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (mode == 99) { if (id.x == 0 && id.y == 0) st.Store4(slot * 32, uint4(0, 0, 0, 0)); if (id.x == 1 && id.y == 0) st.Store4(slot * 32 + 16, uint4(0, 0, 0, 0)); return; }
+    if (id.x >= (uint)W || id.y >= (uint)H) return;
+    float2 g = gmv[id.xy];
+    if (valid == 0) { if (mode >= 2) outmv[id.xy] = g; return; }
+    float d = depth[id.xy];
+    float2 ndc = float2((id.x + 0.5) / W * 2 - 1, 1 - (id.y + 0.5) / H * 2);
+    float2 mv = CamMv(M, ndc, d, g);
+    // LEFTOBJ (mode 4): the right eye's own camera motion + the LEFT eye's object motion (wind, characters) at the same
+    // world point. The left eye is the game's own pass: its vectors are right for everything. M2 = right clip -> left clip,
+    // M3 = left clip -> left previous clip (its camera motion). Not seen by the left eye (depths disagree) = camera only.
+    float objn = 0; bool matched = false;
+    if (mode == 4) {
+        float2 o = mv;
+        float4 pl = mul(M2, float4(ndc, d, 1));
+        if (lvalid != 0 && valid2 != 0 && pl.w > 1e-6) {
+            float2 nl = pl.xy / pl.w; float dlp = pl.z / pl.w;
+            int2 q = int2(floor((nl.x * 0.5 + 0.5) * W), floor((0.5 - nl.y * 0.5) * H));
+            if (q.x >= 0 && q.y >= 0 && q.x < (int)W && q.y < (int)H) {
+                float4 L = ltex[q];
+                float tol = 0.02 * min(max(abs(L.z), abs(dlp)), max(1 - L.z, 1 - dlp)) + 1e-6;
+                if (abs(L.z - dlp) <= tol) {
+                    float2 nq = float2((q.x + 0.5) / W * 2 - 1, 1 - (q.y + 0.5) / H * 2);
+                    float2 obj = L.xy - CamMv(M3, nq, L.z, L.xy);
+                    o = mv + obj; matched = true; objn = abs(obj.x * sx) + abs(obj.y * sy);
+                }
+            }
+        }
+        outmv[id.xy] = o;
+    }
+    else if (mode >= 2) outmv[id.xy] = mv;
+    if ((id.x & 7) == 0 && (id.y & 7) == 0) {
+        float2 dd = (mv - g) * float2(sx, sy);   // pixels
+        st.InterlockedAdd(slot * 32 + 0, (uint)(min(abs(dd.x) + abs(dd.y), 4000.0) * 16));
+        st.InterlockedAdd(slot * 32 + 4, asuint(int(clamp(dd.x, -4000, 4000) * 16)));
+        st.InterlockedAdd(slot * 32 + 8, asuint(int(clamp(dd.y, -4000, 4000) * 16)));
+        st.InterlockedAdd(slot * 32 + 12, 1);
+        float2 gp = g * float2(sx, sy);
+        st.InterlockedAdd(slot * 32 + 16, (uint)(min(abs(gp.x) + abs(gp.y), 4000.0) * 16));
+        float2 cp = mv * float2(sx, sy);
+        st.InterlockedAdd(slot * 32 + 20, (uint)(min(abs(cp.x) + abs(cp.y), 4000.0) * 16));
+        if (mode == 4 && matched) {   // matched share + mean object motion taken from the left eye
+            st.InterlockedAdd(slot * 32 + 24, (uint)(min(objn, 4000.0) * 16)); st.InterlockedAdd(slot * 32 + 28, 1);
+        }
+    }
+}
+)";
+// LEFTOBJ: the left eye's motion vectors + depth, copied at the left eye's evaluate (the right eye's replay reuses those
+// textures before its own evaluate runs) into one float4 texture the right eye's pass reads.
+static const char* kLeftHlsl = R"(
+Texture2D<float> depth : register(t0);
+Texture2D<float2> gmv : register(t1);
+RWTexture2D<float4> o : register(u0);
+cbuffer C : register(b0) { uint W, H; };
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= W || id.y >= H) return;
+    o[id.xy] = float4(gmv[id.xy], depth[id.xy], 1);
+}
+)";
+static ID3D12RootSignature* g_leftRs; static ID3D12PipelineState* g_leftPso; static bool g_leftFailed = false;
+static ID3D12Resource* g_leftTex = nullptr; static UINT g_leftW = 0, g_leftH = 0; static std::atomic<uint64_t> s_leftCopies{0};
+static ID3D12RootSignature* g_camRs; static ID3D12PipelineState* g_camPso; static bool g_camFailed = false;
+static ID3D12Resource* g_camCb; static uint8_t* g_camCbPtr; static ID3D12Resource* g_camStats; static ID3D12Resource* g_camRb; static uint8_t* g_camRbPtr;
+static const UINT kCamSlots = 16;
+static std::mutex g_camMu; static std::vector<UINT> g_camPending; static UINT g_camNext = 0;
+struct CamOut { ID3D12Resource* tex = nullptr; UINT w = 0, h = 0; };
+static CamOut g_camOut[4]; static UINT g_camOutNext = 0;
+static std::atomic<uint64_t> s_camDispatch{0}, s_camSubst{0}, s_camNoM{0};
+static float g_camPrevJit[2] = {0, 0}; static bool g_camPrevJitOk = false;
+static bool InitCamMv(ID3D12Device* dev) {
+    if (g_camPso) return true;
+    if (g_camFailed) return false;
+    g_camFailed = true;
+    if (!InitComposite(dev)) return false;   // descriptor heap ring
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto compile = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
+    ID3DBlob *cs = nullptr, *err = nullptr;
+    if (!compile || FAILED(compile(kCamHlsl, strlen(kCamHlsl), "cammv", nullptr, nullptr, "main", "cs_5_0", 1 << 15, 0, &cs, &err))) {
+        LOGE("cammv: shader: %s", err ? (const char*)err->GetBufferPointer() : "?"); if (err) err->Release(); return false; }
+    D3D12_DESCRIPTOR_RANGE r[2] = {};
+    r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r[0].NumDescriptors = 4; r[0].BaseShaderRegister = 0; r[0].OffsetInDescriptorsFromTableStart = 0;
+    r[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r[1].NumDescriptors = 2; r[1].BaseShaderRegister = 0; r[1].OffsetInDescriptorsFromTableStart = 4;
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[0].DescriptorTable.NumDescriptorRanges = 2; rp[0].DescriptorTable.pDescriptorRanges = r;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[1].Descriptor.ShaderRegister = 0;
+    D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = 2; rd.pParameters = rp;
+    ID3DBlob* sig = nullptr;
+    if (FAILED(SerializeRS(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) { LOGE("cammv: root signature"); cs->Release(); return false; }
+    dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&g_camRs); sig->Release();
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature = g_camRs; pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+    dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&g_camPso); cs->Release();
+    auto buffer = [&](D3D12_HEAP_TYPE t, UINT64 size, D3D12_RESOURCE_FLAGS f, D3D12_RESOURCE_STATES s, ID3D12Resource** out) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = t;
+        D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = size; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1;
+        d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; d.Flags = f;
+        return SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, s, nullptr, __uuidof(ID3D12Resource), (void**)out));
+    };
+    bool ok = g_camRs && g_camPso;
+    ok = ok && buffer(D3D12_HEAP_TYPE_UPLOAD, kCamSlots * 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &g_camCb);
+    ok = ok && buffer(D3D12_HEAP_TYPE_DEFAULT, kCamSlots * 32, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &g_camStats);
+    ok = ok && buffer(D3D12_HEAP_TYPE_READBACK, kCamSlots * 32, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &g_camRb);
+    D3D12_RANGE none{0, 0};
+    ok = ok && SUCCEEDED(g_camCb->Map(0, &none, (void**)&g_camCbPtr)) && SUCCEEDED(g_camRb->Map(0, nullptr, (void**)&g_camRbPtr));
+    if (!ok) { LOGE("cammv: resources failed"); return false; }
+    memset(g_camCbPtr, 0, kCamSlots * 256);
+    g_camFailed = false;
+    LOGI("cammv: pipeline ready");
+    return true;
+}
+// Shadow list, right eye: records our camera motion pass. Returns our MV texture (mode 2 / 4) or nullptr (keep the game's).
+static ID3D12Resource* CamMvRecord(ID3D12GraphicsCommandList* cl, ID3D12Resource* depthR, ID3D12Resource* mvR, unsigned w, unsigned h, float sx, float sy, float jitX, float jitY) {
+    if (!g_camMv || !depthR || !mvR || !w || !h) return nullptr;
+    ID3D12Device* dev = nullptr;
+    if (FAILED(cl->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) || !dev) return nullptr;
+    ID3D12Resource* out = nullptr; bool ok = InitCamMv(dev);
+    if (ok) {
+        UINT slot;
+        { std::lock_guard<std::mutex> l(g_camMu); slot = g_camNext++ % kCamSlots; g_camPending.push_back(slot); }
+        // jitter: per-slot constants written now (known at record time); the matrix comes at Present
+        float* f = (float*)(g_camCbPtr + slot * 256);
+        f[16] = (float)w; f[17] = (float)h; f[18] = sx; f[19] = sy;
+        float dj[2] = {0, 0};
+        if (g_camPrevJitOk && g_camMvJitter) { dj[0] = g_camMvJitter * (g_camPrevJit[0] - jitX); dj[1] = g_camMvJitter * (g_camPrevJit[1] - jitY); }
+        g_camPrevJit[0] = jitX; g_camPrevJit[1] = jitY; g_camPrevJitOk = true;
+        f[20] = dj[0]; f[21] = dj[1];
+        uint32_t* u = (uint32_t*)f; u[22] = (uint32_t)g_camMv; u[23] = slot; u[24] = 0;   // valid = 0 until CamMvFrame
+        if (g_camMv >= 2) {
+            CamOut& o = g_camOut[g_camOutNext++ % 4];
+            if (!o.tex || o.w != w || o.h != h) {
+                if (o.tex) DeferRes(o.tex); o.tex = nullptr;
+                D3D12_RESOURCE_DESC d = mvR->GetDesc(); d.Width = w; d.Height = h; d.MipLevels = 1; d.DepthOrArraySize = 1; d.Alignment = 0;
+                d.Format = DXGI_FORMAT_R16G16_FLOAT; d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource), (void**)&o.tex);
+                o.w = w; o.h = h;
+                if (o.tex) LOGI("cammv: own motion-vector texture %ux%u", w, h);
+            }
+            out = o.tex;
+            if (!out) u[22] = 1;
+        }
+        UINT set = (g_ring++ % kSets) * kPerSet;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += (SIZE_T)set * g_inc;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_heap->GetGPUDescriptorHandleForHeapStart(); gpu.ptr += (UINT64)set * g_inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{}; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
+        DXGI_FORMAT df = depthR->GetDesc().Format;
+        sd.Format = (df == DXGI_FORMAT_R32_TYPELESS || df == DXGI_FORMAT_D32_FLOAT) ? DXGI_FORMAT_R32_FLOAT : df == DXGI_FORMAT_R24G8_TYPELESS ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : df == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : df;
+        dev->CreateShaderResourceView(depthR, &sd, cpu); cpu.ptr += g_inc;
+        sd.Format = Typed(mvR->GetDesc().Format); dev->CreateShaderResourceView(mvR, &sd, cpu); cpu.ptr += g_inc;
+        {   // t2: the left eye's copy (LEFTOBJ, mode 4) when it exists at this size, else a null view
+            const bool lok = g_camMv == 4 && g_leftTex && g_leftW == w && g_leftH == h;
+            u[26] = lok ? 1u : 0u;
+            sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; dev->CreateShaderResourceView(lok ? g_leftTex : nullptr, &sd, cpu); cpu.ptr += g_inc;
+        }
+        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        dev->CreateShaderResourceView(nullptr, &sd, cpu); cpu.ptr += g_inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; ud.Format = DXGI_FORMAT_R16G16_FLOAT;
+        dev->CreateUnorderedAccessView(out, nullptr, &ud, cpu); cpu.ptr += g_inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC bu{}; bu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; bu.Format = DXGI_FORMAT_R32_TYPELESS;
+        bu.Buffer.NumElements = kCamSlots * 8; bu.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        dev->CreateUnorderedAccessView(g_camStats, nullptr, &bu, cpu);
+        ID3D12DescriptorHeap* heaps[] = {g_heap};
+        cl->SetDescriptorHeaps(1, heaps);
+        cl->SetComputeRootSignature(g_camRs);
+        cl->SetPipelineState(g_camPso);
+        cl->SetComputeRootDescriptorTable(0, gpu);
+        // clear this slot's statistics (a second tiny constant slot: same matrix area, mode 99)
+        UINT cslot;
+        { std::lock_guard<std::mutex> l(g_camMu); cslot = g_camNext++ % kCamSlots; }
+        uint32_t* cu = (uint32_t*)(g_camCbPtr + cslot * 256); cu[22] = 99; cu[23] = slot;
+        cl->SetComputeRootConstantBufferView(1, g_camCb->GetGPUVirtualAddress() + cslot * 256);
+        cl->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER ub{}; ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub.UAV.pResource = g_camStats;
+        cl->ResourceBarrier(1, &ub);
+        cl->SetComputeRootConstantBufferView(1, g_camCb->GetGPUVirtualAddress() + slot * 256);
+        cl->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        cl->ResourceBarrier(1, &ub);
+        Barrier(cl, g_camStats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cl->CopyBufferRegion(g_camRb, slot * 32, g_camStats, slot * 32, 32);
+        Barrier(cl, g_camStats, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (out) Barrier(cl, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        s_camDispatch++;
+    }
+    dev->Release();
+    return out;
+}
+static bool InitLeftCopy(ID3D12Device* dev) {
+    if (g_leftPso) return true;
+    if (g_leftFailed) return false;
+    g_leftFailed = true;
+    if (!InitComposite(dev)) return false;
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto compile = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
+    ID3DBlob *cs = nullptr, *err = nullptr;
+    if (!compile || FAILED(compile(kLeftHlsl, strlen(kLeftHlsl), "leftobj", nullptr, nullptr, "main", "cs_5_0", 1 << 15, 0, &cs, &err))) {
+        LOGE("leftobj: shader: %s", err ? (const char*)err->GetBufferPointer() : "?"); if (err) err->Release(); return false; }
+    D3D12_DESCRIPTOR_RANGE r[2] = {};
+    r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r[0].NumDescriptors = 2; r[0].BaseShaderRegister = 0; r[0].OffsetInDescriptorsFromTableStart = 0;
+    r[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r[1].NumDescriptors = 1; r[1].BaseShaderRegister = 0; r[1].OffsetInDescriptorsFromTableStart = 2;
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[0].DescriptorTable.NumDescriptorRanges = 2; rp[0].DescriptorTable.pDescriptorRanges = r;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[1].Constants.ShaderRegister = 0; rp[1].Constants.Num32BitValues = 2;
+    D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = 2; rd.pParameters = rp;
+    ID3DBlob* sig = nullptr;
+    if (FAILED(SerializeRS(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) { LOGE("leftobj: root signature"); cs->Release(); return false; }
+    dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)&g_leftRs); sig->Release();
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature = g_leftRs; pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+    dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&g_leftPso); cs->Release();
+    if (!g_leftRs || !g_leftPso) { LOGE("leftobj: pipeline failed"); return false; }
+    g_leftFailed = false; LOGI("leftobj: pipeline ready");
+    return true;
+}
+// Game list, left eye's evaluate: copy its motion vectors + depth (render subrect w x h) into g_leftTex.
+static void LeftCopyRecord(ID3D12GraphicsCommandList* cl, ID3D12Resource* depthR, ID3D12Resource* mvR, unsigned w, unsigned h) {
+    if (!depthR || !mvR || !w || !h) return;
+    if (cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && cl->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
+    ID3D12Device* dev = nullptr;
+    if (FAILED(cl->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) || !dev) return;
+    if (InitLeftCopy(dev)) {
+        if (!g_leftTex || g_leftW != w || g_leftH != h) {
+            if (g_leftTex) DeferRes(g_leftTex);
+            g_leftTex = nullptr;
+            D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = w; d.Height = h; d.DepthOrArraySize = 1; d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; d.SampleDesc.Count = 1; d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, __uuidof(ID3D12Resource), (void**)&g_leftTex);
+            g_leftW = w; g_leftH = h;
+            LOGI("leftobj: left-eye motion copy %ux%u %s", w, h, g_leftTex ? "made" : "FAILED");
+        }
+        if (g_leftTex) {
+            UINT set = (g_ring++ % kSets) * kPerSet;
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += (SIZE_T)set * g_inc;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_heap->GetGPUDescriptorHandleForHeapStart(); gpu.ptr += (UINT64)set * g_inc;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{}; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
+            DXGI_FORMAT df = depthR->GetDesc().Format;
+            sd.Format = (df == DXGI_FORMAT_R32_TYPELESS || df == DXGI_FORMAT_D32_FLOAT) ? DXGI_FORMAT_R32_FLOAT : df == DXGI_FORMAT_R24G8_TYPELESS ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : df == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : df;
+            dev->CreateShaderResourceView(depthR, &sd, cpu); cpu.ptr += g_inc;
+            sd.Format = Typed(mvR->GetDesc().Format); dev->CreateShaderResourceView(mvR, &sd, cpu); cpu.ptr += g_inc;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; ud.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            dev->CreateUnorderedAccessView(g_leftTex, nullptr, &ud, cpu);
+            Barrier(cl, g_leftTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            ID3D12DescriptorHeap* heaps[] = {g_heap};
+            cl->SetDescriptorHeaps(1, heaps);
+            cl->SetComputeRootSignature(g_leftRs);
+            cl->SetPipelineState(g_leftPso);
+            cl->SetComputeRootDescriptorTable(0, gpu);
+            const UINT wh[2] = {w, h}; cl->SetComputeRoot32BitConstants(1, 2, wh, 0);
+            cl->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+            Barrier(cl, g_leftTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            s_leftCopies++;
+        }
+    }
+    dev->Release();
+}
+static void CamMvAfter(ID3D12GraphicsCommandList* cl, ID3D12Resource* out) {
+    if (out) Barrier(cl, out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+void CamMvFrame(const double* M, const double* M2, const double* M3) {
+    std::vector<UINT> pend;
+    { std::lock_guard<std::mutex> l(g_camMu); pend.swap(g_camPending); }
+    if (!g_camCbPtr) return;
+    if (!M) s_camNoM++;
+    for (UINT s : pend) {
+        float* f = (float*)(g_camCbPtr + s * 256);
+        if (M) for (int i = 0; i < 16; ++i) f[i] = (float)M[i];
+        if (M2) for (int i = 0; i < 16; ++i) f[28 + i] = (float)M2[i];
+        if (M3) for (int i = 0; i < 16; ++i) f[44 + i] = (float)M3[i];
+        ((uint32_t*)f)[24] = M ? 1u : 0u; ((uint32_t*)f)[25] = (M && M2 && (g_camMv != 4 || M3)) ? 1u : 0u;
+    }
+    // statistics of slots written a while ago (the GPU is long done with them)
+    static DWORD t0 = 0; static double sAbs = 0, sDx = 0, sDy = 0, sG = 0, sC = 0, sR = 0; static uint64_t sN = 0, sM = 0;
+    if (g_camRbPtr && !pend.empty()) {
+        UINT old = (pend.front() + kCamSlots - 8) % kCamSlots;
+        const uint32_t* q = (const uint32_t*)(g_camRbPtr + old * 32);
+        if (q[3] > 0 && q[3] < 100000) { sAbs += q[0] / 16.0; sDx += (int32_t)q[1] / 16.0; sDy += (int32_t)q[2] / 16.0; sG += q[4] / 16.0; sC += q[5] / 16.0; sR += q[6] / 16.0; sN += q[3]; sM += q[7]; }
+    }
+    DWORD now = GetTickCount();
+    if (now - t0 >= 5000) {
+        t0 = now;
+        if (g_camMv) LOGI("cammv %d: right eye, ours vs the game's motion vectors: mean |difference| %.2f px, mean difference x %+.2f y %+.2f px | mean |game| %.2f px, mean |ours| %.2f px (%llu samples) | passes %llu, handed to DLSS %llu, frames without matrix %llu, jitter mode %d",
+                      g_camMv, sN ? sAbs / sN : 0.0, sN ? sDx / sN : 0.0, sN ? sDy / sN : 0.0, sN ? sG / sN : 0.0, sN ? sC / sN : 0.0, (unsigned long long)sN,
+                      (unsigned long long)s_camDispatch.exchange(0), (unsigned long long)s_camSubst.exchange(0), (unsigned long long)s_camNoM.exchange(0), g_camMvJitter);
+        if (g_camMv == 4) LOGI("leftobj: right eye takes the left eye's object motion on %.0f %% of the picture, mean %.2f px there | left copies %llu",
+                                sN ? 100.0 * sM / sN : 0.0, sM ? sR / sM : 0.0, (unsigned long long)s_leftCopies.exchange(0));
+        sAbs = sDx = sDy = sG = sC = sR = 0; sN = 0; sM = 0;
+    }
+}
+
 static const char* kPresetKeys[] = {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced",
     "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"};
 static ID3D12Resource* MakeTex(ID3D12GraphicsCommandList* cl, ID3D12Resource* like, UINT w, UINT h) {
@@ -417,6 +728,30 @@ static unsigned Evaluate(PFN_Eval orig, ID3D12GraphicsCommandList* cl, const Ngx
         if (!w) w = GetUI(p, "Width");
         if (!hh) hh = GetUI(p, "Height");
         g_lastRW = w; g_lastRH = hh;
+    }
+    if (g_camMv == 4 && sr && p && h && t_eye == 0) {   // LEFTOBJ: keep the left eye's vectors + depth for the right eye's pass
+        ID3D12Resource* dR = nullptr; ID3D12Resource* mR = nullptr;
+        unsigned w = GetUI(p, "DLSS.Render.Subrect.Dimensions.Width"), hh = GetUI(p, "DLSS.Render.Subrect.Dimensions.Height");
+        if (!w) w = GetUI(p, "Width");
+        if (!hh) hh = GetUI(p, "Height");
+        if (Ok(p->Get("Depth", &dR)) && Ok(p->Get("MotionVectors", &mR)) && dR && mR) LeftCopyRecord(cl, dR, mR, w, hh);
+    }
+    if (g_camMv && sr && p && h && t_eye == 1) {   // CAMMV: right eye's camera motion (measure / replace the game's vectors)
+        ID3D12Resource* dR = nullptr; ID3D12Resource* mR = nullptr;
+        unsigned w = GetUI(p, "DLSS.Render.Subrect.Dimensions.Width"), hh = GetUI(p, "DLSS.Render.Subrect.Dimensions.Height");
+        if (!w) w = GetUI(p, "Width");
+        if (!hh) hh = GetUI(p, "Height");
+        float sx = GetF(p, "MV.Scale.X"), sy = GetF(p, "MV.Scale.Y"); if (sx == 0) sx = 1; if (sy == 0) sy = 1;
+        if (Ok(p->Get("Depth", &dR)) && Ok(p->Get("MotionVectors", &mR)) && dR && mR && !cfg.enabled) {
+            ID3D12Resource* ours = CamMvRecord(cl, dR, mR, w, hh, sx, sy, GetF(p, "Jitter.Offset.X"), GetF(p, "Jitter.Offset.Y"));
+            if (ours) {
+                p->Set("MotionVectors", ours); s_camSubst++;
+                unsigned r = orig(cl, h, p, cb);
+                p->Set("MotionVectors", mR);
+                CamMvAfter(cl, ours);
+                return r;
+            }
+        }
     }
     if (!cfg.enabled || !sr || !p || !h) { if (cfg.enabled && !sr) s_skipped++; return orig(cl, h, p, cb); }
     unsigned outW = GetUI(p, "OutWidth"), outH = GetUI(p, "OutHeight");
