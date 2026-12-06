@@ -308,6 +308,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "D12Test")) { extern int g_d12Test; g_d12Test = iv; }
         else if (EqNoCase(key, "D12HudLayer")) { extern int g_d12Hud; g_d12Hud = iv; }
         else if (EqNoCase(key, "D12Wait")) { extern int g_d12Wait; g_d12Wait = iv; }
+        else if (EqNoCase(key, "FollowWrapperBuffers")) { extern int g_followWrap; g_followWrap = iv; }                  // off-screen wrapper (HAGS / Streamline): 1 auto, 0 off
         else if (EqNoCase(key, "TitleFlat")) { extern int g_titleFlat; g_titleFlat = iv; }
         else if (EqNoCase(key, "D12SkipShadows")) { extern int g_skipShadows; g_skipShadows = iv; }
         else if (EqNoCase(key, "D12Snapshot")) { extern int g_d12Snap; g_d12Snap = iv; }
