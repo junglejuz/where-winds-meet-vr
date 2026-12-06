@@ -155,3 +155,20 @@ default 96); `FastAerDepthTrace = N` logs the depth candidates of N frames. `dum
   every mode - and compare frame rates on the user's PC, the test PC's upload memory reads far faster.
 - **HAGS warning (after 0.10.40, next build):** the red banner shows only when HAGS is on and the buffers are not
   followed (90 s after start, or `FollowWrapperBuffers = 0`), and goes away when the follow starts.
+
+## 0.10.41 - 0.10.42: the Native freeze, frame cap for the alternate-eye modes
+
+- **Freeze (picture stops, sound goes on; twice at 60 - 66 % of the world load, once mid-play), user's PC.** 0.10.41
+  added the stall report (`stall.cpp`: no Present for 5 / 12 / 30 s -> call stacks of the render thread and of every
+  thread inside the mod, as module+offset; symbolize with `llvm-symbolizer --obj=dist/mod/dxgi.dll --relative-address`
+  against the build's pdb). It showed a lock-order deadlock: game -> GFSDK Aftermath -> driver (holding the driver's
+  lock) -> hooked `ResourceBarrier` -> waits for the mirror's `g_mu`; another thread in `D12MirrorOnClose` held `g_mu`
+  and waited inside the driver's `Close`. An old flaw of the two-pass code, not of the merged PRs (the left-eye motion
+  copy was suspected first, wrongly). 0.10.42, LOCK RULE in dx12_mirror.cpp: `g_mu` is never held across a D3D12
+  call - shadow lists are closed, created and released outside it (`needsClose`, `AcquirePooled`, `CreateShadow`).
+- **Panel 110 fps, fpsVR 37 - 46 in AFR / Stereo Rebuild.** The game ran free at 105 - 120 fps with the GPU at 98 %; the
+  headset thread got only 45 frames a second through (SteamVR throttled to half rate). 0.10.42: `FrameCap` (default 1,
+  panel Debug page) holds the game to the headset's refresh rate in these modes (`framecap.cpp`), and the XR device
+  asks for GPU thread priority 7. User's log of 0.10.42: game 90.0 fps, 450 headset frames per 5 s, all with a new
+  game frame. Confirmed by the user in the headset ("works well").
+- 0.10.41 also: no left-eye motion copy with foveated DLSS (unused there).
