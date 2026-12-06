@@ -27,6 +27,7 @@
 #include "wwm_stereo.h"
 #include "wwm_hud.h"
 #include "wwm_history.h"
+namespace so6vr { void StallNotePresent(); }   // stall.cpp
 namespace so6vr {
 bool D12Active(); void D12OnPresent(IDXGISwapChain* sc); void D12OnSwapChain(IUnknown* dev, IDXGISwapChain* sc); void D12HudForgetBackBuffers(); void D12BridgeWaitPending(); void D12HudBackBuffers(IDXGISwapChain* sc);
  extern std::atomic<bool> g_captureLog; uint64_t XrLatestSeq(); extern HWND g_gameWnd; void StereoAfterPresent(IDXGISwapChain* sc); extern std::atomic<bool> g_dumpKey; }
@@ -270,6 +271,7 @@ static PresentPhases g_phases;
 HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     bool outer = t_inPresent++ == 0 && !(flags & DXGI_PRESENT_TEST);
     LARGE_INTEGER pt0, pt1, pt2; QueryPerformanceCounter(&pt0);
+    if (outer) StallNotePresent();
     if (outer) { OnPresent(sc, sync, flags); StereoOnPresent(sc); XrOnPresent(sc); }
     QueryPerformanceCounter(&pt1);
     HRESULT hr = o_Present(sc, sync, flags);
@@ -284,6 +286,7 @@ HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags) 
 HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
     bool outer = t_inPresent++ == 0 && !(flags & DXGI_PRESENT_TEST);
     LARGE_INTEGER pt0, pt1, pt2; QueryPerformanceCounter(&pt0);
+    if (outer) StallNotePresent();
     if (outer) { OnPresent(sc, sync, flags); StereoOnPresent(sc); XrOnPresent(sc); }
     QueryPerformanceCounter(&pt1);
     HRESULT hr = o_Present1(sc, sync, flags, p);

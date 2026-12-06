@@ -48,6 +48,7 @@
 #include "vrkit_record.h"
 #include "vrkit_pose_replay.h"
 #include <string>
+namespace so6vr { void StallCheck(); }   // stall.cpp
 namespace so6vr {
 std::atomic<uint64_t> s_d12Afr[2];
 extern int g_afr; static bool g_aerDumpNow = false;
@@ -875,6 +876,7 @@ void YawPose(XrPosef& p, float deg) {
 std::atomic<uint64_t> s_reprojected{0};
 
 void SubmitOneFrame() {
+    StallCheck();   // stall.cpp: the game stopped presenting? -> call stacks into the log
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
     if (XR_FAILED(p_xrWaitFrame(g_session, &wi, &fs))) { Sleep(5); return; }

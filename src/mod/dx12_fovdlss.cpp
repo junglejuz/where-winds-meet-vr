@@ -763,7 +763,7 @@ static unsigned Evaluate(PFN_Eval orig, ID3D12GraphicsCommandList* cl, const Ngx
         if (!hh) hh = GetUI(p, "Height");
         g_lastRW = w; g_lastRH = hh;
     }
-    if (g_camMv == 4 && t_twoPass && sr && p && h && t_eye == 0) {   // LEFTOBJ: keep the left eye's vectors + depth for the right eye's pass
+    if (g_camMv == 4 && t_twoPass && sr && p && h && t_eye == 0 && !cfg.enabled) {   // (not with foveated DLSS: the right-eye pass below is off then)   // LEFTOBJ: keep the left eye's vectors + depth for the right eye's pass
         ID3D12Resource* dR = nullptr; ID3D12Resource* mR = nullptr;
         unsigned w = GetUI(p, "DLSS.Render.Subrect.Dimensions.Width"), hh = GetUI(p, "DLSS.Render.Subrect.Dimensions.Height");
         if (!w) w = GetUI(p, "Width");
