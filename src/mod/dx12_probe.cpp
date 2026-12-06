@@ -39,11 +39,13 @@ unsigned g_bbW = 0, g_bbH = 0; void D12RenderSize(unsigned* w, unsigned* h);
 void D12VrsOnPresent(); void D12VrsOnSetRT(ID3D12GraphicsCommandList* cl, bool scene); void D12VrsOnReset(void* cl); void D12VrsReport(char* buf, size_t size); bool D12RtvSize(D3D12_CPU_DESCRIPTOR_HANDLE h, UINT64* w, UINT* ht);
 std::atomic<int> g_afrEyeNow{0}; int D12AfrEyeNow() { return g_afrEyeNow.load(std::memory_order_relaxed); }
 void D12ShadowHookDevice(ID3D12Device* d); void D12ShadowOnSetRT(void* cl, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* ds); bool D12ShadowSkip(void* cl); void D12ShadowOnClose(void* cl); void D12ShadowReport(char* buf, size_t size);
+void D12WrapOnExecute(ID3D12CommandQueue* q, void* cl); void D12WrapAfterPresentQueueExecute(ID3D12CommandQueue* q); void D12WrapUpdate(); ID3D12CommandQueue* D12WrapGameQueue(); void D12WrapReport(char* buf, size_t size);   // dx12_bridge.cpp
 void D12ViewOnExecute(void* cl); void D12ViewOnClose(void* cl); void D12ViewOnReset(void* cl); void D12ViewPickFrame(); void CameraInstallLate(); void HeadTrackReport(char* buf, size_t size);
 
 namespace {
 
-ID3D12CommandQueue* g_queue = nullptr;
+ID3D12CommandQueue* g_queue = nullptr;          // the queue the game submits its frame on (swap chain's queue, or the wrapper-follow's game queue)
+ID3D12CommandQueue* g_presentQueue = nullptr;   // the queue the presented swap chain was created on
 ID3D12Device* g_dev = nullptr;
 
 // ---- per-list recording statistics -------------------------------------------------------------------------
@@ -170,6 +172,7 @@ void STDMETHODCALLTYPE hk_ECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* 
     { std::lock_guard<std::mutex> l(g_tidMu); g_eclTid[GetCurrentThreadId()]++; }
     if (tr) LOGI("d12 trace: ExecuteCommandLists queue %p%s, %u lists, thread %lu", q, q == g_queue ? " (swapchain queue)" : "", n, GetCurrentThreadId());
     for (UINT i = 0; i < n; ++i) {
+        D12WrapOnExecute(q, lists[i]);
         D12ViewOnExecute(lists[i]); D12HudOnExecute(lists[i]); D12HistOnExecute(lists[i]);
         ListStat s; bool known = false;
         {   std::lock_guard<std::mutex> l(g_mu);
@@ -183,6 +186,7 @@ void STDMETHODCALLTYPE hk_ECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* 
     }
     D12ViewSnapshot();   // copies of the constants these lists bound, before the game can reuse the memory
     o_ECL(q, n, lists);
+    if (q == g_presentQueue && q != g_queue) D12WrapAfterPresentQueueExecute(q);   // wrapped: mark the wrapper's copy for the game's queue to wait on
 }
 
 // ---- NGX (DLSS) ----------------------------------------------------------------------------------------------
@@ -340,6 +344,8 @@ void D12OnSwapChain(IUnknown* dev, IDXGISwapChain* sc) {
     bool first = !g_d12.exchange(true);
     if (g_queue) g_queue->Release();
     g_queue = q;
+    if (g_presentQueue) g_presentQueue->Release();
+    g_presentQueue = q; q->AddRef();
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
     q->GetDevice(__uuidof(ID3D12Device), (void**)&g_dev);
     D12HudHookDevice(g_dev); D12ShadowHookDevice(g_dev); D12HudBackBuffers(sc);
@@ -359,6 +365,11 @@ void D12OnPresent(IDXGISwapChain* sc) {
     D12MirrorNewFrame();
     { const bool twoPass = g_config.activeMode == Config::Native && !g_afr; D12MirrorEnable(twoPass); extern int g_d12Snap; D12ViewWantSnapshots(twoPass && g_d12Snap); }
     D12ViewPickFrame();            // this frame's camera, for the head-pose match in XrOnPresent
+    {   // off-screen wrapper (dx12_bridge.cpp): the game's queue is the one that executes its frame, not the swap chain's
+        D12WrapUpdate();
+        ID3D12CommandQueue* want = D12WrapGameQueue(); if (!want) want = g_presentQueue;
+        if (want && want != g_queue) { void D12MirrorDiscardFrame(); D12MirrorDiscardFrame(); { std::lock_guard<std::mutex> l(g_callMu); g_frameReset = true; } want->AddRef(); ID3D12CommandQueue* old = g_queue; g_queue = want; if (old) old->Release(); LOGI("d12: the game's frame queue is now %p (%s)", (void*)want, want == g_presentQueue ? "the swap chain's own queue" : "followed: another queue than the swap chain's"); }
+    }
     { void D12SceneScan(); D12SceneScan(); }   // does another camera than the head-tracked one draw the scene? (dx12_scene.cpp)
     D12HistFrameEnd(g_dev, g_config.activeMode == Config::Native && !g_afr);
     if (f == 1) CameraInstallLate();   // the engine's camera functions (same exe in both graphics modes)
@@ -405,7 +416,7 @@ void D12OnPresent(IDXGISwapChain* sc) {
         { char br[700]; void D12BridgeReport(char*, size_t); void XrReport(char*, size_t); D12BridgeReport(br, 160); size_t l = strlen(br); snprintf(br + l, sizeof(br) - l, " | "); l = strlen(br); XrReport(br + l, sizeof(br) - l); LOGI("%s", br); }
         LOGI("d12 stats: %.1f fps | per frame: %.1f ExecuteCommandLists, %.1f lists (%.1f not seen recording), %.0f draws, %.1f dispatches, %.1f RT binds, %.2f NGX evaluates | %s | lists open %zu, closed-not-executed %zu",
              fr * 1000.0 / double(now - lastTick), ecl / fr, ls / fr, un / fr, dr / fr, di / fr, rt / fr, ng / fr, tids, open, closed);
-        { char hr2[400]; D12HudReport(hr2, sizeof(hr2)); LOGI("%s", hr2); }
+        { char hr2[400]; D12HudReport(hr2, sizeof(hr2)); LOGI("%s", hr2); D12WrapReport(hr2, sizeof(hr2)); LOGI("%s", hr2); }
         { char sr[200]; D12ShadowReport(sr, sizeof(sr)); LOGI("%s", sr); }
         { char vr[240]; D12VrsReport(vr, sizeof(vr)); LOGI("%s", vr); } fovdlss::Report();
         LOGI("d12 NGX: right-eye evaluates %.2f per frame (%llu failed)", s_eyeEval.exchange(0) / (fr > 0 ? fr : 1.0), (unsigned long long)s_eyeEvalFail.load());

@@ -44,6 +44,8 @@ void StereoD12End();
 
 extern int g_d12Test;
 extern unsigned g_bbW, g_bbH; void D12RenderSize(unsigned* w, unsigned* h);
+ID3D12Resource* D12FrameBackBuffer(IDXGISwapChain3* s3); void D12WrapBeforeFirstCopy(ID3D12CommandQueue* q); bool D12WrapActive();   // off-screen wrapper follow (below)
+bool D12IsGameBackBuffer(ID3D12Resource* r, bool* wrap); void D12WrapNoteOpener(void* cl, ID3D12Resource* r); void D12WrapNoteCopy(ID3D12Resource* d, ID3D12Resource* s); extern std::atomic<uint64_t> s_realRtUse;
 int g_d12Wait = 2;   // config D12Wait: when the render thread waits for the right-eye pass: 0 never (unsafe), 1 in Present, 2 at the game's next submit
 int g_d12Snap = 1;   // config D12Snapshot: 1 = copy the constants when the game submits its lists (0 = read them at Present as before)
 int g_patchThreads = -1;   // config D12PatchThreads: -1 = automatic, 1 = only the render thread
@@ -366,10 +368,11 @@ bool D12BridgeFrame(IDXGISwapChain* sc, ID3D11Device** dev, ID3D11DeviceContext*
     do {
         if (!EnsureDevice(d12)) { g_failed = true; break; }
         if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&s3)) || !s3) break;
-        if (FAILED(s3->GetBuffer(s3->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb)) || !bb) break;
+        if (!(bb = D12FrameBackBuffer(s3))) break;   // (the real back buffer, or the wrapper's off-screen one the game drew into)
         D3D12_RESOURCE_DESC bd = bb->GetDesc();
         if (bd.SampleDesc.Count != 1) break;
         if (!EnsureRing(d12, (UINT)bd.Width, bd.Height, bd.Format)) { g_failed = true; break; }
+        D12WrapBeforeFirstCopy(q);   // wrapped: the game's queue waits (GPU side) until the wrapper's copy for the monitor is done
         int k = CopyBackBuffer(q, bb, true);
         if (k < 0) break;
         *dev = g_bDev; *ctx = g_bCtx; *frame = g_tex11[k];
@@ -392,6 +395,8 @@ bool D12BridgeFrame(IDXGISwapChain* sc, ID3D11Device** dev, ID3D11DeviceContext*
 bool D12StereoRight(IDXGISwapChain* sc, const HeadFrame& hf, ID3D11Texture2D** right) {
     if (g_failed || !g_fence12 || !sc) return false;
     std::vector<std::vector<ID3D12CommandList*>> calls;
+    ID3D12CommandQueue* D12MirrorFrameQueue();
+    ID3D12CommandQueue* collectedOn = D12MirrorFrameQueue();   // before the take (the take clears the frame)
     bool have = D12MirrorTakeFrame(calls);
     const uint8_t* block = nullptr; unsigned W = 0, H = 0;
     if (!have) { s_replaySkipReset++; D12MirrorFrameDone(nullptr, 0); return false; }
@@ -450,6 +455,11 @@ bool D12StereoRight(IDXGISwapChain* sc, const HeadFrame& hf, ID3D11Texture2D** r
     if (!setUp) { s_replayNoSetup++; D12MirrorFrameDone(nullptr, 0); return false; }
     ID3D12CommandQueue* q = nullptr; ID3D12Device* d12 = nullptr;
     if (!D12QueueAndDevice(&q, &d12)) { D12MirrorFrameDone(nullptr, 0); return false; }
+    if (collectedOn && collectedOn != q) {   // never replay lists on another queue than the one they ran on (a queue switch crashed once)
+        static std::atomic<uint64_t> s_otherQueue{0};
+        if (s_otherQueue++ < 5) LOGW("d12 stereo: frame collected on queue %p, the game's queue is now %p - right eye skipped this frame", (void*)collectedOn, (void*)q);
+        q->Release(); d12->Release(); D12MirrorFrameDone(nullptr, 0); return false;
+    }
     LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
     // 1. the right eye's constants into the twins of the game's buffers (the shadow lists bind those)
     uint64_t rows = 0, bytes = 0, missed = 0;
@@ -485,7 +495,7 @@ bool D12StereoRight(IDXGISwapChain* sc, const HeadFrame& hf, ID3D11Texture2D** r
     if (g_d12Test != 1) { D12HistSwap(q, d12, 0); D12ExecuteCalls(q, calls); D12HistSwap(q, d12, 1); }
     bool ok = false;
     IDXGISwapChain3* s3 = nullptr; ID3D12Resource* bb = nullptr;
-    if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&s3)) && s3 && SUCCEEDED(s3->GetBuffer(s3->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb)) && bb) {
+    if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&s3)) && s3 && (bb = D12FrameBackBuffer(s3)) != nullptr) {
         int k = CopyBackBuffer(q, bb);
         if (k >= 0) { *right = g_tex11[k]; ok = true; s_replays++; }
     }
@@ -535,7 +545,9 @@ void D12HudHookDevice(ID3D12Device* d) {
 }
 // Before the swapchain's buffers are released (ResizeBuffers): forget them and the views made of them, so that a
 // new render target at a recycled address is never taken for the back buffer.
+void D12WrapForget(); void D12WrapOnReset(void* cl);
 void D12HudForgetBackBuffers() {
+    D12WrapForget();
     std::vector<ID3D12Resource*> old;
     { std::unique_lock<std::shared_mutex> l(g_bbMu); old.swap(g_bbs); }
     std::unique_lock<std::shared_mutex> l(g_rtvMu);
@@ -549,6 +561,97 @@ void D12HudBackBuffers(IDXGISwapChain* sc) {
     s3->Release();
     std::unique_lock<std::shared_mutex> l(g_bbMu); g_bbs.swap(v);
 }
+// ---- Off-screen wrapper: follow the buffers the game really draws into (docs/HAGS.md) ----------------------------------
+// Measured with HAGS on: NVIDIA's frame-generation plugin (sl.dlss_g, loaded whenever HAGS is on) owns the real swap
+// chain; the game draws into the plugin's own textures, and the plugin COPIES the finished picture into the real back
+// buffer just before Present, on its own queue. The real buffers are then never a render target.
+// So: whatever is copied into a real back buffer (same size, 2D) is a back buffer of the game; it is used instead of
+// the real ones while the real ones get no render-target use at all ("wrapped"). The game's queue is the queue that
+// executes the list opening such a buffer. No module names, no calls into the wrapper: works for any wrapper that
+// draws off-screen and copies; without one nothing is copied in and nothing changes.
+int g_followWrap = 1;   // config FollowWrapperBuffers: 1 = automatic, 0 = off (behaviour of 0.10.34)
+namespace {
+std::shared_mutex g_wrapMu; std::vector<ID3D12Resource*> g_wrapBbs;   // copy sources, AddRef'd (at most 8)
+std::atomic<bool> g_wrapped{false};
+std::atomic<uint64_t> s_copyIn{0}, s_wrapOpeners{0}, s_wrapWaits{0};
+std::mutex g_olMu; std::unordered_map<void*, ID3D12Resource*> g_openerLists;   // lists (being recorded / waiting) that open a followed buffer
+std::atomic<ID3D12Resource*> g_lastOpened{nullptr};          // the followed buffer opened by the last EXECUTED opener list = this frame's
+std::atomic<ID3D12CommandQueue*> g_openerQueue{nullptr};     // the queue that executed it = the game's queue
+ID3D12Fence* g_wrapFence = nullptr; std::atomic<UINT64> g_wrapVal{0}; UINT64 g_wrapWaited = 0;
+}
+bool D12WrapActive() { return g_followWrap && g_wrapped.load(std::memory_order_relaxed); }
+// Real back buffer, or (wrapped) a followed one. *wrap = which.
+bool D12IsGameBackBuffer(ID3D12Resource* r, bool* wrap) {
+    *wrap = false;
+    { std::shared_lock<std::shared_mutex> l(g_bbMu); for (auto* x : g_bbs) if (x == r) return true; }
+    if (!D12WrapActive()) return false;
+    std::shared_lock<std::shared_mutex> l(g_wrapMu); for (auto* x : g_wrapBbs) if (x == r) { *wrap = true; return true; }
+    return false;
+}
+// From the copy hooks (game and wrapper lists; the mod's own copies do not come here).
+void D12WrapNoteCopy(ID3D12Resource* d, ID3D12Resource* s) {
+    if (!g_followWrap || !d || !s || d == s) return;
+    bool real = false; { std::shared_lock<std::shared_mutex> l(g_bbMu); for (auto* x : g_bbs) if (x == d) { real = true; break; } }
+    if (!real) return;
+    D3D12_RESOURCE_DESC dd = d->GetDesc(), sd = s->GetDesc();
+    if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sd.Width != dd.Width || sd.Height != dd.Height) return;
+    s_copyIn++;
+    { std::shared_lock<std::shared_mutex> l(g_wrapMu); for (auto* x : g_wrapBbs) if (x == s) return; }
+    std::unique_lock<std::shared_mutex> l(g_wrapMu);
+    for (auto* x : g_wrapBbs) if (x == s) return;
+    if (g_wrapBbs.size() >= 8) { g_wrapBbs.front()->Release(); g_wrapBbs.erase(g_wrapBbs.begin()); }
+    s->AddRef(); g_wrapBbs.push_back(s);
+    LOGI("d12 wrapper: %p (%llux%u format %d) is copied into the real back buffer %p - a buffer the game draws into (%zu known)", (void*)s, (unsigned long long)sd.Width, sd.Height, (int)sd.Format, (void*)d, g_wrapBbs.size());
+}
+void D12WrapNoteOpener(void* cl, ID3D12Resource* r) { std::lock_guard<std::mutex> l(g_olMu); if (g_openerLists.size() > 256) g_openerLists.clear(); g_openerLists[cl] = r; }
+// From ExecuteCommandLists, for every list: an opener list tells this frame's buffer and the game's queue.
+void D12WrapOnExecute(ID3D12CommandQueue* q, void* cl) {
+    ID3D12Resource* r = nullptr;
+    { std::lock_guard<std::mutex> l(g_olMu); auto it = g_openerLists.find(cl); if (it == g_openerLists.end()) return; r = it->second; g_openerLists.erase(it); }
+    g_lastOpened = r; g_openerQueue = q; s_wrapOpeners++;
+}
+void D12WrapOnReset(void* cl) { std::lock_guard<std::mutex> l(g_olMu); g_openerLists.erase(cl); }
+// After an ExecuteCommandLists on the swap chain's own queue while wrapped and the game is on another queue: mark it, so
+// the game's queue can wait for the wrapper's copy before the mod writes the same texture (right-eye pass).
+void D12WrapAfterPresentQueueExecute(ID3D12CommandQueue* q) {
+    if (!D12WrapActive() || !q) return;
+    if (!g_wrapFence) { ID3D12Device* d = nullptr; if (FAILED(q->GetDevice(__uuidof(ID3D12Device), (void**)&d)) || !d) return; d->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g_wrapFence); d->Release(); if (!g_wrapFence) return; }
+    UINT64 v = g_wrapVal.load() + 1; q->Signal(g_wrapFence, v); g_wrapVal = v;
+}
+void D12WrapBeforeFirstCopy(ID3D12CommandQueue* q) {
+    if (!D12WrapActive() || !g_wrapFence || !q) return;
+    UINT64 v = g_wrapVal.load(); if (!v || v == g_wrapWaited) return;
+    q->Wait(g_wrapFence, v); g_wrapWaited = v; s_wrapWaits++;
+}
+// The game's picture of this frame: wrapped = the followed buffer its last opener list drew into; else the real one.
+ID3D12Resource* D12FrameBackBuffer(IDXGISwapChain3* s3) {
+    if (D12WrapActive()) { ID3D12Resource* r = g_lastOpened.load(); if (r) { std::shared_lock<std::shared_mutex> l(g_wrapMu); for (auto* x : g_wrapBbs) if (x == r) { r->AddRef(); return r; } } }
+    ID3D12Resource* bb = nullptr; if (FAILED(s3->GetBuffer(s3->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb))) return nullptr; return bb;
+}
+// Render thread at Present, every 30 frames: wrapped = copies into the real buffers and no render-target use of them.
+// Once wrapped it stays so until the real buffers are drawn into again (loading screens have no copies).
+std::atomic<uint64_t> s_realRtUse{0};
+void D12WrapUpdate() {
+    static uint64_t n = 0; if ((++n % 30) != 0) return;
+    const uint64_t c = s_copyIn.exchange(0), u = s_realRtUse.exchange(0);
+    const bool was = g_wrapped.load(), now = g_followWrap && (was ? u == 0 : (c > 0 && u == 0));
+    if (now != was) { size_t k = 0; { std::shared_lock<std::shared_mutex> l(g_wrapMu); k = g_wrapBbs.size(); }
+        LOGI("d12 wrapper: %s (last 30 frames: %llu copies into the real back buffer, %llu render-target uses of it; %zu buffers followed; FollowWrapperBuffers %d)",
+             now ? "the game draws OFF-SCREEN behind a wrapper - following its buffers" : "back to the swap chain's own buffers", (unsigned long long)c, (unsigned long long)u, k, g_followWrap); }
+    g_wrapped = now;
+}
+// The queue the mod should treat as the game's: the opener queue while wrapped, else nullptr (= the swap chain's queue).
+ID3D12CommandQueue* D12WrapGameQueue() { return D12WrapActive() ? g_openerQueue.load() : nullptr; }
+void D12WrapForget() {
+    std::vector<ID3D12Resource*> old; { std::unique_lock<std::shared_mutex> l(g_wrapMu); old.swap(g_wrapBbs); }
+    g_lastOpened = nullptr; { std::lock_guard<std::mutex> l(g_olMu); g_openerLists.clear(); }
+    for (auto* r : old) r->Release();
+}
+void D12WrapReport(char* buf, size_t size) {
+    size_t k = 0; { std::shared_lock<std::shared_mutex> l(g_wrapMu); k = g_wrapBbs.size(); }
+    snprintf(buf, size, "d12 wrapper: %s, %zu buffers followed, %llu opener lists executed, %llu GPU waits for the wrapper's copy, game queue %p (FollowWrapperBuffers %d)",
+             D12WrapActive() ? "FOLLOWING" : "not wrapped", k, (unsigned long long)s_wrapOpeners.exchange(0), (unsigned long long)s_wrapWaits.exchange(0), (void*)g_openerQueue.load(), g_followWrap);
+}
 extern std::atomic<uint64_t> g_xrAfrTick; extern int g_afr;
 std::atomic<uint64_t> g_openerTick{0}; std::atomic<uint64_t> s_hudLate{0};
 static bool AfrHudWanted() { return g_afr && g_config.activeMode == Config::Native && g_d12Hud == 1 && GetTickCount64() - g_xrAfrTick.load(std::memory_order_relaxed) < 500; }
@@ -560,8 +663,9 @@ static bool AfrHudWanted() { return g_afr && g_config.activeMode == Config::Nati
 void D12HudOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b) {
     for (UINT i = 0; i < n; ++i) {
         if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b[i].Transition.StateBefore != D3D12_RESOURCE_STATE_PRESENT || !(b[i].Transition.StateAfter & D3D12_RESOURCE_STATE_RENDER_TARGET)) continue;
-        bool is = false; { std::shared_lock<std::shared_mutex> l(g_bbMu); for (auto* x : g_bbs) if (x == b[i].Transition.pResource) { is = true; break; } }
-        if (!is) continue;
+        bool wrap = false;
+        if (!D12IsGameBackBuffer(b[i].Transition.pResource, &wrap)) continue;
+        if (!wrap) s_realRtUse++; else D12WrapNoteOpener(cl, b[i].Transition.pResource);
         HudList& s = t_hl; if (s.cl != cl) { s = HudList{}; s.cl = cl; }
         s.opener = true; g_openerTick.store(GetTickCount64(), std::memory_order_relaxed);
     }
@@ -575,7 +679,7 @@ const D3D12_CPU_DESCRIPTOR_HANDLE* D12HudOnSetRT(ID3D12GraphicsCommandList* cl, 
     if (n != 1 || !rt) return rt;
     RtvInfo inf{};
     { std::shared_lock<std::shared_mutex> l(g_rtvMu); auto it = g_rtvMap.find(rt[0].ptr); if (it == g_rtvMap.end()) return rt; inf = it->second; }
-    { std::shared_lock<std::shared_mutex> l(g_bbMu); bool is = false; for (auto* b : g_bbs) if (b == inf.res) { is = true; break; } if (!is) return rt; }
+    { bool wrap = false; if (!D12IsGameBackBuffer(inf.res, &wrap)) return rt; if (!wrap) s_realRtUse++; }
     s_bbBinds++;
     if (s.bb != inf.res) { s.bb = inf.res; s.draws = 0; s.hud = false; s.set = nullptr; }
     s.viewFmt = inf.fmt; s.cur = true;
@@ -625,7 +729,7 @@ void D12HudBeforeDraw(ID3D12GraphicsCommandList* cl) {
     std::lock_guard<std::mutex> l(g_hlMu); g_listSet[cl] = ListHud{ set, false };
 }
 void D12HudOnClose(void* cl) { if (t_hl.cl == cl) t_hl = HudList{}; }
-void D12HudOnReset(void* cl) { if (t_hl.cl == cl) t_hl = HudList{}; std::lock_guard<std::mutex> l(g_hlMu); g_listSet.erase(cl); }
+void D12HudOnReset(void* cl) { D12WrapOnReset(cl); if (t_hl.cl == cl) t_hl = HudList{}; std::lock_guard<std::mutex> l(g_hlMu); g_listSet.erase(cl); }
 void D12HudOnExecute(void* cl) { std::lock_guard<std::mutex> l(g_hlMu); auto it = g_listSet.find(cl); if (it != g_listSet.end()) { g_frameSet = it->second.set; g_frameAfr = it->second.afr; } }
 // Alternate-eye mode, after D12BridgeFrame: this frame's UI picture (bridge-device texture), if the frame had one.
 bool D12HudTakeAfr(ID3D11Texture2D** hud) { std::lock_guard<std::mutex> l(g_hlMu); if (!g_afrSnap) return false; *hud = g_afrSnap->snap11; g_afrSnap = nullptr; return true; }
@@ -720,6 +824,7 @@ struct CopyEnt { ID3D12Resource* d; ID3D12Resource* s; D3D12_RESOURCE_DESC dd, s
 std::mutex g_copyMu; std::vector<CopyEnt> g_copies; int g_copyFrames = 0;
 }
 void D12CopyNote(ID3D12Resource* d, ID3D12Resource* s) {
+    D12WrapNoteCopy(d, s);
     if (g_copyLog <= 0 || !d || !s) return;
     std::lock_guard<std::mutex> l(g_copyMu);
     for (auto& e : g_copies) if (e.d == d && e.s == s) { e.n++; return; }
