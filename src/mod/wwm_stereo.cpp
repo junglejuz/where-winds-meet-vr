@@ -722,7 +722,7 @@ bool StereoInReplay() { return t_replay; }
 ID3D11Resource* StereoFinalTarget() { return g_final; }
 ID3D11Texture2D* StereoComposite() { return g_frameViewOk ? static_cast<ID3D11Texture2D*>(g_final) : nullptr; }
 // ---- DX12 two-pass stereo: the same view search, eye transform and constant patch, on memory the DX12 side hands in.
-static ViewRows s_d12v; static EyeXf s_d12xf; uint64_t s_d12Begin = 0, s_d12NoView = 0, s_d12Origin = 0, s_d12BadXf = 0;
+static ViewRows s_d12v; static EyeXf s_d12xf; static ViewRows s_d12vPrev; static EyeXf s_d12xfPrev{}; static bool s_d12PrevOk = false, s_d12HaveCur = false; uint64_t s_d12Begin = 0, s_d12NoView = 0, s_d12Origin = 0, s_d12BadXf = 0;
 // block = the frame's main per-view block (>= 96 rows), W x H = its size marker. False: no right eye for this frame.
 bool StereoD12Begin(const uint8_t* block, size_t bytes, unsigned W, unsigned H, const HeadFrame& hf) {
     std::vector<uint8_t> d(block, block + bytes);
@@ -749,12 +749,68 @@ bool StereoD12Begin(const uint8_t* block, size_t bytes, unsigned W, unsigned H, 
         float lr = sqrtf(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]), lu = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
         for (int j = 0; j < 3; ++j) g_patchD[j] = (lr > 1e-6f ? rt[j] / lr * ox : 0.0f) + (lu > 1e-6f ? up[j] / lu * oy : 0.0f);
     }
-    g_frameView = v; g_frameViewOk = true; s_d12v = v; s_d12xf = xf;
+    s_d12vPrev = s_d12v; s_d12xfPrev = s_d12xf; s_d12PrevOk = s_d12HaveCur;   // the previous frame's set-up (right-eye motion vectors)
+    g_frameView = v; g_frameViewOk = true; s_d12v = v; s_d12xf = xf; s_d12HaveCur = true;
     g_wFrame++; g_wNovel = 0; g_wNoteLen = 0; g_wNoted = 0; g_wNote[0] = 0; if (!g_wSeen.empty()) g_wSeen.clear();
     s_d12Begin++;
     return true;
 }
 void StereoD12EyeShift(float d[3]) { memcpy(d, g_patchD, 12); }
+// Right-eye motion vectors (dx12_fovdlss.cpp): matrices between this frame's and the previous frame's clip spaces, in double
+// (world positions are thousands of units). The left eye is the game's own view (s_d12v.vp); the right eye is it through
+// this frame's eye transform (VP_R = X(xf) * VP). False = no previous set-up.
+static void EyeVp(const ViewRows& v, const EyeXf& x, double o[16]) {
+    for (int j = 0; j < 4; ++j) {
+        o[0 + j] = double(x.Ax) * v.vp[0 + j] + double(x.Bx) * v.vp[12 + j] + (j == 3 ? double(x.Cx) : 0.0);
+        o[4 + j] = double(x.Ay) * v.vp[4 + j] + double(x.By) * v.vp[12 + j] + (j == 3 ? double(x.Cy) : 0.0);
+        o[8 + j] = v.vp[8 + j]; o[12 + j] = v.vp[12 + j];
+    }
+}
+static bool Inv4(const double* m, double* inv) {
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+    double det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (!(fabs(det) > 1e-30) || !std::isfinite(det)) return false;
+    for (int i = 0; i < 16; ++i) inv[i] /= det;
+    return true;
+}
+// M = right clip -> right previous clip (the right eye's own camera motion).
+bool StereoD12RightReproj(double M[16]) {
+    if (!s_d12PrevOk || !s_d12v.ok) return false;
+    double a[16], b[16], inv[16];
+    EyeVp(s_d12v, s_d12xf, a); EyeVp(s_d12vPrev, s_d12xfPrev, b);
+    if (!Inv4(a, inv)) return false;
+    for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) { double t = 0; for (int k = 0; k < 4; ++k) t += b[r * 4 + k] * inv[k * 4 + c]; M[r * 4 + c] = t; }
+    return true;
+}
+// RL = right clip -> left clip (this frame), ML = left clip -> left previous clip (the left eye's camera motion).
+bool StereoD12LeftMats(double RL[16], double ML[16]) {
+    if (!s_d12PrevOk || !s_d12v.ok) return false;
+    double R[16], L[16], Lp[16], iR[16], iL[16];
+    EyeVp(s_d12v, s_d12xf, R);
+    for (int i = 0; i < 16; ++i) { L[i] = s_d12v.vp[i]; Lp[i] = s_d12vPrev.vp[i]; }
+    if (!Inv4(R, iR) || !Inv4(L, iL)) return false;
+    for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) {
+        double a = 0, b = 0;
+        for (int k = 0; k < 4; ++k) { a += L[r * 4 + k] * iR[k * 4 + c]; b += Lp[r * 4 + k] * iL[k * 4 + c]; }
+        RL[r * 4 + c] = a; ML[r * 4 + c] = b;
+    }
+    return true;
+}
 void StereoD12Describe(char* buf, size_t size) {
     snprintf(buf, size, "view cam %.3f %.3f %.3f | w row %.4f %.4f %.4f %.3f | eye shift %.4f %.4f %.4f | previous cam %s %.3f %.3f %.3f", s_d12v.cam[0], s_d12v.cam[1], s_d12v.cam[2], s_d12v.vp3[0], s_d12v.vp3[1], s_d12v.vp3[2], s_d12v.vp3[3], g_patchD[0], g_patchD[1], g_patchD[2], g_prevCamOk ? "ok" : "none", g_prevCam[0], g_prevCam[1], g_prevCam[2]);
 }
