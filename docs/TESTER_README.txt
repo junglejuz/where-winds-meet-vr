@@ -1,4 +1,4 @@
-WHERE WINDS MEET VR - tester build 0.10.35 (DirectX 12)
+WHERE WINDS MEET VR - tester build 0.10.36 (DirectX 12)
 ======================================================
 A VR mod for Where Winds Meet: real 3D for both eyes, head tracking, the game's HUD on a panel in front of you,
 DLSS. This is a TEST build. Please report what you see (section 7).
@@ -73,6 +73,8 @@ Settings worth knowing (panel, page "View"):
   eyes are new every frame at close to the frame rate of AFR. Native is still the default; switch in the panel
   (View page) and switch back if it looks wrong. Look for: flicker at the edges of close things (characters,
   weapons, grass), and hair or effects that seem to jump. Please report what you see.
+  To compare (panel, Debug page): "Fast AER: seamless infill edges" 1 / 0, "AFR / Fast AER: DLSS history per
+  eye" 1 / 0 (look while turning the head), "Fast AER: show rebuilt areas" 1 tints everything that was filled in.
 - Resolution scale: the first thing to lower when the frame rate is too low.
 - Foveated DLSS: DLSS on the centre of each eye only. About 15 % faster; the edge of the picture is softer.
 - World scale, sharpening, level horizon, DLSS model preset.

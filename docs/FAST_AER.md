@@ -1,4 +1,4 @@
-# Fast AER (RenderMode = FastAER) - 0.10.35
+# Fast AER (RenderMode = FastAER) - 0.10.35, updated 0.10.36
 
 One eye is drawn per game frame (as in AFR); the other eye is rebuilt from that frame's picture and depth, so the
 headset gets both eyes new every frame, of the same moment, with this frame's poses. Native stereo is unchanged and
@@ -74,18 +74,61 @@ frame-to-frame change of the game itself (TAA, wind in the grass).
 - The source test at a 10 % depth step fired on every grass blade (history used over the whole meadow). Now: sure
   cases (the source pixel's own distance is nearer) at 10 %, the doubtful ones only at a 25 % step.
 
+## 0.10.36: seamless edges, DLSS per eye, pass timings (tests 275 - 276)
+
+From the updated guides (`Seamless_Infill_Edges.pdf`, `Upscalers_and_TAA_Fixes.pdf`, `Stereo_Recon_v2_Upgrade.pdf`,
+reference GOTGVR 0.7.40 - 0.7.56).
+
+**Seamless-edges pass** (`seamfix` in `fast_aer.cpp`, config `FastAerSeamless`, default 1). Its own compute pass
+right after the resolve, same bindings; it leaves at once unless the pixel is
+- (a) a narrow hole with the same surface on both sides (the resolve's "crack") where the drawn depth shows something
+  15 % nearer at that place (3 taps): the strip a thin object hid. -> the eye's last frame, else the surface's own
+  colours from both sides blended across;
+- (b) a seen pixel beside a hole (any of 4 sides): the eye's last frame when it shows the same surface (5 %), else the
+  same surface a band further away from the hole in the drawn picture (band 1 px; 4 depth cells, at most 5 px, when
+  the depth is smaller than the picture);
+- (c) a seen pixel the forward pass marked (lowest bit of its key = 0: something clearly nearer beside its source) -
+  the 0.10.35 "source test", moved out of the resolve (the guide's rule: never grow the resolve).
+Debug tint 1: green = from the last frame, yellow = from a band away. Rebuilt eye against the same eye drawn one frame
+later, same scene (test 275): 2.16 / 2.03 with the pass, 2.23 / 2.16 without.
+
+**Upscaler per eye** (config `DlssPerEye`, default 1; AFR and Fast AER). The second DLSS feature the mod already makes
+for the right eye is now used on the game's own list when the right eye is drawn, and the motion vectors DLSS reads
+are a copy moved to that eye's own previous camera (`MvForEye`, `kMvEyeHlsl` in `dx12_fovdlss.cpp`):
+`mv + (uv in the eye's own previous frame - uv in the game's previous frame)`, both from the frame's depth and the
+view matrices (`D12ViewRecording` = the view of the lists being recorded; `AerMvMatrices`). The game keeps its real
+previous camera. Test PC: vectors are R16G16_FLOAT at render size in uv units (mv scale 960 x 540), DLSS's depth is
+R32_FLOAT.
+Test 276, head still, sharpness of the drawn eye (mean gradient) / rebuilt-against-drawn difference:
+
+| Mode | drawn eye | difference |
+|---|---|---|
+| 0 one instance, the game's vectors | sharp | 1.08 - 1.14 |
+| 1 instance per eye, vectors moved (default) | sharp | 1.25 - 1.33 |
+| 3 instance per eye, correction reversed (test) | blurred, doubled post | 1.41 - 1.50 |
+| 2 instance per eye, the game's vectors (test) | blurred | 1.50 - 1.51 |
+
+So the correction has the right sign and size (2 and 3 smear, 1 does not). With the head still, mode 0 and 1 are
+equally sharp; that per-eye is better while turning is the guide's claim and is NOT shown by these tests (three
+dumps each with a moving fake head gave no clear difference).
+
+**Timings.** GPU timestamps around the passes read forward 0.12 ms, resolve 0.07 ms, seamless edges 0.08 ms - too
+small to believe for 2 million pixels; treat them as unproven. Frame rate with the seam pass on / off: 69.2 / 69.8.
+
+Not taken from the guides: the game's TAA off + FXAA (Messiah's TAA switch is not found), jitter per eye, the
+frame-generation rules.
+
 ## Not done / not known
 
 - Never seen in a headset. Flicker between an eye's drawn and rebuilt frames is the thing to look for.
 - Things without depth (alpha-blended hair, particles, glows) move with what is behind them.
-- The game's TAA / DLSS sees the eyes alternate (one shared history, the game's own motion vectors - a consistent
-  pair). Foveated DLSS keeps a per-eye centre history with the shared previous camera: not consistent, not looked at.
+- Without DLSS the game's own TAA sees the eyes alternate with one history. Foveated DLSS with Fast AER: not tried.
 - Without a scene depth or a view (menus, movies) the frame goes out as plain AFR.
 - Other picture formats than R8G8B8A8_UNORM are refused (plain AFR then).
 
 ## Config keys (also through live.txt)
 
-`RenderMode = FastAER`; `FastAerDebug` 1 = tint (orange mirrored background, blue the eye's own last frame, red
+`RenderMode = FastAER`; `FastAerSeamless`, `DlssPerEye` (above; also on the panel's Debug page); `FastAerDebug` 1 = tint (orange mirrored background, blue the eye's own last frame, red
 nothing found), 2 = the distance map; `FastAerHistory = 0` never use the last frame; `FastAerGapReach` (px at 1920,
 default 96); `FastAerDepthTrace = N` logs the depth candidates of N frames. `dump.now` writes two frames in a row
 (`eye_left.bmp` / `eye_right.bmp`, then `*_2.bmp`): each eye once drawn and once rebuilt.

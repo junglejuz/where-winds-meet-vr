@@ -23,6 +23,7 @@ namespace vrkit { namespace record { void RegisterMenuPage(const char* page, con
 
 #include "mod_paths.h"
 namespace so6vr {
+extern int g_aerSeamless, g_dlssPerEye, g_aerDebug;   // fast_aer.cpp, dx12_probe.cpp
 int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
 extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
 
@@ -270,6 +271,12 @@ void Register() {
     vrkit::record::RegisterMenuPage("Debug", modDir.c_str(), [] { LOGI("menu: 'Open the log folder and quit the game' - the game is ended on purpose"); },
         [](const char* page) { vrkit::Options::Get().AddInt(page, "StatsIntervalSec", "Log statistics every (s)", &g_config.statsIntervalSec, 0, 120, 5,
                 "Seconds between performance lines in wwmvr.log (0 = off).");
+            { vrkit::Options::Get().AddInt(page, "FastAerSeamless", "Fast AER: seamless infill edges", &g_aerSeamless, 0, 1, 1,
+                "1 = the seamless-edges pass (thin objects are not doubled, no outline where the rebuilt\narea meets the real picture). 0 = off, to compare.");
+              vrkit::Options::Get().AddInt(page, "DlssPerEye", "AFR / Fast AER: DLSS history per eye", &g_dlssPerEye, 0, 1, 1,
+                "1 = each eye has its own DLSS instance and its motion vectors point into that eye's own\nlast frame. 0 = one shared instance with the game's vectors, to compare.");
+              vrkit::Options::Get().AddInt(page, "FastAerDebug", "Fast AER: show rebuilt areas", &g_aerDebug, 0, 2, 1,
+                "1 = tint what was filled in: blue = from the eye's own last frame, orange = background\nmirrored in, green / yellow = seam pixels, red = nothing found. 2 = distance map."); }
             vrkit::Options::Get().AddAction(page, "Write pictures (F11)", [] { g_dumpKey = true; LOGI("menu: dump requested"); },
             "Writes both eye images and the HUD image into the mod folder\n(dumpNN_*.bmp). Use it while the picture is wrong.");
             vrkit::Options::Get().AddAction(page, "Write pictures of all menu pages", [] { g_menuShots = 1; LOGI("menu: pictures of all pages requested"); },

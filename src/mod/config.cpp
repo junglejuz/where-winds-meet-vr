@@ -290,6 +290,8 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "StereoPatchPosition")) { extern int g_patchPos; g_patchPos = iv; }
         else if (EqNoCase(key, "SymmetricFov")) { extern int g_symmetricFov; g_symmetricFov = iv; }
         else if (EqNoCase(key, "FastAerDebug")) { extern int g_aerDebug; g_aerDebug = iv; }
+        else if (EqNoCase(key, "FastAerSeamless")) { extern int g_aerSeamless; g_aerSeamless = iv; }
+        else if (EqNoCase(key, "DlssPerEye")) { extern int g_dlssPerEye; g_dlssPerEye = iv; }
         else if (EqNoCase(key, "FastAerHistory")) { extern int g_aerHistory; g_aerHistory = iv; }
         else if (EqNoCase(key, "FastAerGapReach")) { extern float g_aerReach; g_aerReach = (float)atof(val.c_str()); }
         else if (EqNoCase(key, "FastAerDepthTrace")) { extern int g_aerDepthTrace; g_aerDepthTrace = iv; }

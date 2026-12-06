@@ -46,6 +46,7 @@ static unsigned GetUI(const NgxParam* p, const char* n, unsigned def = 0) {
     int i = 0; if (p && Ok(p->Get(n, &i))) return (unsigned)i;
     return def;
 }
+static float GetF(const NgxParam* p, const char* n, float def = 0) { float v = 0; return (p && Ok(p->Get(n, &v))) ? v : def; }
 static bool Has(const NgxParam* p, const char* n) { unsigned v; return p && Ok(p->Get(n, &v)); }
 
 typedef unsigned(__cdecl* PFN_Create)(ID3D12GraphicsCommandList*, unsigned, NgxParam*, NgxHandle**);
@@ -217,6 +218,33 @@ cbuffer C : register(b0) { uint bx, by, w, h; float dx, dy; uint p0, p1; };
 }
 )";
 static ID3D12PipelineState* g_psoMv;
+// Alternate-eye modes, an upscaler history per eye: that history is 2 frames old (the other eye was drawn in between),
+// but the game's motion vectors point into the LAST frame's camera - the other eye's. This pass writes a copy of the
+// motion vectors with the camera part moved to this eye's own previous camera; the upscaler reads the copy, the
+// game keeps its real previous camera for everything else (after GOTGVR 0.7.44, Upscalers_and_TAA_Fixes 2.3).
+//   mv_new = mv + (uv in this eye's previous frame - uv in the game's previous frame) x size / mv scale
+static const char* kMvEyeHlsl = R"(
+#pragma pack_matrix(row_major)
+Texture2D<float4> mvsrc : register(t0);
+Texture2D<float> dep : register(t1);
+RWTexture2D<float2> mvout : register(u0);
+cbuffer C : register(b0) { float4x4 ToGame; float4x4 ToEye; float4 Sz; float4 Dz; };   // Sz: mv w, h, mv scale x, y; Dz: depth w, h, depth base x, y
+float2 Uv(float4 c) { return c.xy / c.w * float2(0.5, -0.5) + 0.5; }
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)Sz.x || id.y >= (uint)Sz.y) return;
+    float2 mv = mvsrc[id.xy].xy;
+    float2 uv = (float2(id.xy) + 0.5) / Sz.xy;
+    float d = dep[min(uint2(uv * Dz.xy), uint2(Dz.xy) - 1) + uint2(Dz.zw)];
+    float4 c = float4(uv * float2(2, -2) + float2(-1, 1), d, 1.0);
+    float4 a = mul(ToGame, c), b = mul(ToEye, c);
+    if (a.w <= 1e-7 || b.w <= 1e-7 || abs(Sz.z) < 1e-9 || abs(Sz.w) < 1e-9) { mvout[id.xy] = mv; return; }
+    mvout[id.xy] = mv + (Uv(b) - Uv(a)) * Sz.xy / Sz.zw;
+}
+)";
+static ID3D12PipelineState* g_psoMvEye;
+struct MvEye { bool on = false; float toGame[16], toEye[16]; };
+static thread_local MvEye t_mvEye;
+static std::atomic<uint64_t> s_mvEye{0}, s_mvEyeSkip{0};
 typedef HRESULT(WINAPI* PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 static ID3D12RootSignature* g_rs; static ID3D12PipelineState* g_pso; static ID3D12DescriptorHeap* g_heap;
 static UINT g_inc = 0, g_ring = 0; static const UINT kSets = 64, kPerSet = 6;
@@ -236,7 +264,7 @@ static bool InitComposite(ID3D12Device* dev) {
     r[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r[1].NumDescriptors = 2; r[1].BaseShaderRegister = 0; r[1].OffsetInDescriptorsFromTableStart = 4;
     D3D12_ROOT_PARAMETER rp[2] = {};
     rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[0].DescriptorTable.NumDescriptorRanges = 2; rp[0].DescriptorTable.pDescriptorRanges = r;
-    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[1].Constants.Num32BitValues = 24; rp[1].Constants.ShaderRegister = 0;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[1].Constants.Num32BitValues = 48; rp[1].Constants.ShaderRegister = 0;
     D3D12_STATIC_SAMPLER_DESC ss{}; ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; ss.MaxLOD = D3D12_FLOAT32_MAX;
     D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = 2; rd.pParameters = rp; rd.NumStaticSamplers = 1; rd.pStaticSamplers = &ss;
     ID3DBlob* sig = nullptr;
@@ -251,6 +279,11 @@ static bool InitComposite(ID3D12Device* dev) {
         dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&g_psoMv);
         cs->Release();
     } else { LOGE("fovdlss: MV shader: %s", err ? (const char*)err->GetBufferPointer() : "?"); if (err) err->Release(); }
+    if (SUCCEEDED(compile(kMvEyeHlsl, strlen(kMvEyeHlsl), "fovdlss_mveye", nullptr, nullptr, "main", "cs_5_0", 1 << 15, 0, &cs, &err))) {
+        pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+        dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&g_psoMvEye);
+        cs->Release();
+    } else { LOGE("fovdlss: per-eye MV shader: %s", err ? (const char*)err->GetBufferPointer() : "?"); if (err) err->Release(); }
     D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = kSets * kPerSet; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&g_heap);
     g_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -593,13 +626,100 @@ void HostCreated(unsigned feature, void* params, void* handle) {
     g_createOutH[h->id] = GetUI(p, "OutHeight");
 }
 // in place of the original evaluate; orig = the real NVSDK_NGX_D3D12_EvaluateFeature(_C)
+static DXGI_FORMAT DepthSrv(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UNORM: return DXGI_FORMAT_R16_UNORM;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+struct MvEyeTex { ID3D12Resource* t = nullptr; UINT w = 0, h = 0; DXGI_FORMAT f = DXGI_FORMAT_UNKNOWN; };
+static MvEyeTex g_mvEyeTex[4]; static unsigned g_mvEyeRing = 0;
+// The game's motion vectors rewritten for this eye's own previous camera, into one of the mod's textures (left in
+// NON_PIXEL_SHADER_RESOURCE for the upscaler; the caller puts it back to UNORDERED_ACCESS after the evaluate).
+static ID3D12Resource* MvForEye(ID3D12GraphicsCommandList* cl, NgxParam* p) {
+    ID3D12Resource* mv = nullptr; ID3D12Resource* depth = nullptr;
+    if (!Ok(p->Get("MotionVectors", &mv)) || !mv || !Ok(p->Get("Depth", &depth)) || !depth) return nullptr;
+    const D3D12_RESOURCE_DESC md = mv->GetDesc(), dd = depth->GetDesc();
+    const DXGI_FORMAT mf = Typed(md.Format), df = DepthSrv(dd.Format);
+    if ((mf != DXGI_FORMAT_R16G16_FLOAT && mf != DXGI_FORMAT_R32G32_FLOAT && mf != DXGI_FORMAT_R16G16B16A16_FLOAT) || df == DXGI_FORMAT_UNKNOWN ||
+        GetUI(p, "DLSS.Input.MV.Subrect.Base.X") || GetUI(p, "DLSS.Input.MV.Subrect.Base.Y")) {
+        static bool said = false; if (!said) { said = true; LOGW("fovdlss: per-eye motion vectors not possible here (mv format %d, depth format %d) - the game's vectors are used", (int)md.Format, (int)dd.Format); }
+        return nullptr;
+    }
+    unsigned rw = GetUI(p, "DLSS.Render.Subrect.Dimensions.Width"), rh = GetUI(p, "DLSS.Render.Subrect.Dimensions.Height");
+    if (!rw || !rh) { rw = (unsigned)dd.Width; rh = dd.Height; }
+    // the vectors cover the render size (low resolution) or the output size
+    const bool low = md.Width <= (UINT64)rw + 8 || (GetUI(p, "DLSS.Feature.Create.Flags") & kMVLowRes) != 0;
+    const UINT mw = low ? (rw < md.Width ? rw : (UINT)md.Width) : (UINT)md.Width, mh = low ? (rh < md.Height ? rh : md.Height) : md.Height;
+    ID3D12Device* dev = nullptr;
+    if (FAILED(cl->GetDevice(__uuidof(ID3D12Device), (void**)&dev)) || !dev) return nullptr;
+    ID3D12Resource* out = nullptr;
+    if (InitComposite(dev) && g_psoMvEye) {
+        MvEyeTex& x = g_mvEyeTex[g_mvEyeRing++ & 3];
+        if (!x.t || x.w != md.Width || x.h != md.Height || x.f != DXGI_FORMAT_R16G16_FLOAT) {
+            DeferRes(x.t); x.t = nullptr;
+            D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = md.Width; d.Height = md.Height; d.DepthOrArraySize = 1; d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R16G16_FLOAT; d.SampleDesc.Count = 1; d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource), (void**)&x.t))) x.t = nullptr;
+            x.w = (UINT)md.Width; x.h = md.Height; x.f = DXGI_FORMAT_R16G16_FLOAT;
+            if (x.t) LOGI("fovdlss: per-eye motion vectors %ux%u (game's format %d, %s, mv scale %.2f %.2f; depth %llux%u format %d)", x.w, x.h, (int)md.Format, low ? "render size" : "output size", GetF(p, "MV.Scale.X", 1), GetF(p, "MV.Scale.Y", 1), (unsigned long long)dd.Width, dd.Height, (int)dd.Format);
+        }
+        if (x.t) {
+            UINT set = (g_ring++ % kSets) * kPerSet;
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += (SIZE_T)set * g_inc;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_heap->GetGPUDescriptorHandleForHeapStart(); gpu.ptr += (UINT64)set * g_inc;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{}; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
+            sd.Format = mf; dev->CreateShaderResourceView(mv, &sd, cpu); cpu.ptr += g_inc;
+            sd.Format = df; dev->CreateShaderResourceView(depth, &sd, cpu); cpu.ptr += g_inc;
+            sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            for (int i = 0; i < 2; i++) { dev->CreateShaderResourceView(nullptr, &sd, cpu); cpu.ptr += g_inc; }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u{}; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; u.Format = DXGI_FORMAT_R16G16_FLOAT;
+            dev->CreateUnorderedAccessView(x.t, nullptr, &u, cpu); cpu.ptr += g_inc;
+            u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; dev->CreateUnorderedAccessView(nullptr, nullptr, &u, cpu);
+            ID3D12DescriptorHeap* heaps[] = {g_heap};
+            cl->SetDescriptorHeaps(1, heaps);
+            cl->SetComputeRootSignature(g_rs);
+            cl->SetPipelineState(g_psoMvEye);
+            cl->SetComputeRootDescriptorTable(0, gpu);
+            float k[48] = {}; memcpy(k, t_mvEye.toGame, 64); memcpy(k + 16, t_mvEye.toEye, 64);
+            // the vectors are in units of "mv scale" pixels of the grid they are stored on
+            k[32] = (float)mw; k[33] = (float)mh; k[34] = GetF(p, "MV.Scale.X", 1); k[35] = GetF(p, "MV.Scale.Y", 1);
+            if (!low) { k[34] *= (float)rw / (float)mw; k[35] *= (float)rh / (float)mh; }   // output-size vectors still count render pixels
+            k[36] = (float)rw; k[37] = (float)rh; k[38] = (float)GetUI(p, "DLSS.Input.Depth.Subrect.Base.X"); k[39] = (float)GetUI(p, "DLSS.Input.Depth.Subrect.Base.Y");
+            cl->SetComputeRoot32BitConstants(1, 48, k, 0);
+            cl->Dispatch((mw + 7) / 8, (mh + 7) / 8, 1);
+            Barrier(cl, x.t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            out = x.t;
+        }
+    }
+    dev->Release();
+    return out;
+}
+void SetThreadMvEye(const float* toGame, const float* toEye) {
+    t_mvEye.on = toGame && toEye;
+    if (t_mvEye.on) { memcpy(t_mvEye.toGame, toGame, 64); memcpy(t_mvEye.toEye, toEye, 64); }
+}
 unsigned HostEvaluate(void* orig, void* cl, const void* handle, void* params, void* cb) {
-    return Evaluate((PFN_Eval)orig, (ID3D12GraphicsCommandList*)cl, (const NgxHandle*)handle, (NgxParam*)params, cb);
+    NgxParam* p = (NgxParam*)params; ID3D12GraphicsCommandList* l = (ID3D12GraphicsCommandList*)cl;
+    ID3D12Resource* gameMv = nullptr; ID3D12Resource* eyeMv = nullptr;
+    if (t_mvEye.on && l && p) {
+        bool sr = false; { std::lock_guard<std::mutex> lk(g_mu); auto it = g_feature.find(((const NgxHandle*)handle)->id); sr = it != g_feature.end() && it->second == kSR; }
+        if (sr && Ok(p->Get("MotionVectors", &gameMv)) && gameMv) eyeMv = MvForEye(l, p);
+        if (eyeMv) { p->Set("MotionVectors", eyeMv); s_mvEye++; } else s_mvEyeSkip++;
+    }
+    unsigned r = Evaluate((PFN_Eval)orig, l, (const NgxHandle*)handle, p, cb);
+    if (eyeMv) { p->Set("MotionVectors", gameMv); Barrier(l, eyeMv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); }
+    return r;
 }
 void Install() {}   // (host mode: nothing to hook)
 Config GetConfig() { std::lock_guard<std::mutex> l(g_mu); return g_cfg; }
 
 void Report() {
+    { uint64_t n = s_mvEye.exchange(0), k = s_mvEyeSkip.exchange(0); if (n || k) LOGI("fovdlss: motion vectors per eye - %llu evaluations moved to the eye's own previous camera, %llu left as the game's", (unsigned long long)n, (unsigned long long)k); }
     uint64_t e = s_eval.exchange(0), c = s_cropped.exchange(0), k = s_skipped.exchange(0);
     uint64_t mv = s_moved.exchange(0);
     float c0[2], c1[2]; { std::lock_guard<std::mutex> l(g_mu); c0[0] = g_center[0][0]; c0[1] = g_center[0][1]; c1[0] = g_center[1][0]; c1[1] = g_center[1][1]; }

@@ -268,6 +268,27 @@ void D12ViewOnExecute(void* cl) {
         g_recViews.erase(g_recViews.begin() + i); return;
     }
 }
+// The scene view of the frame that is being RECORDED now (lists not executed yet): the perspective block of the
+// scene's render size that most of those lists bound. For work that has to happen while the frame is recorded
+// (per-eye motion vectors for the upscaler, dx12_fovdlss.cpp).
+void D12RenderSize(unsigned* w, unsigned* h);
+bool D12ViewRecording(float cam[3], float vp[16]) {
+    unsigned rw = 0, rh = 0; D12RenderSize(&rw, &rh);
+    std::lock_guard<std::mutex> l(g_vmu);
+    const ViewSeen* best = nullptr; int bestN = 0;
+    for (int pass = 0; pass < 2 && !best; ++pass)
+    for (auto& lv : g_recViews) for (auto& v : lv.v) {
+        if (pass == 0 && (!rw || (unsigned)v.w != rw || (unsigned)v.h != rh)) continue;
+        const float* r3 = v.vp + 12; float len = sqrtf(r3[0] * r3[0] + r3[1] * r3[1] + r3[2] * r3[2]);
+        if (fabsf(len - 1.f) > 0.02f) continue;
+        float chk = r3[0] * v.cam[0] + r3[1] * v.cam[1] + r3[2] * v.cam[2] + r3[3];
+        if (fabsf(chk) > 0.05f + 1e-4f * fabsf(r3[3])) continue;
+        int n = 0; for (auto& lw : g_recViews) for (auto& o : lw.v) if (memcmp(o.cam, v.cam, 12) == 0 && memcmp(o.vp, v.vp, 64) == 0) n++;
+        if (n > bestN) { bestN = n; best = &v; }
+    }
+    if (!best) return false;
+    memcpy(cam, best->cam, 12); memcpy(vp, best->vp, 64); return true;
+}
 // A list is reset without having been executed (or reused): forget what it bound.
 void D12ViewOnReset(void* cl) {
     if (ListUses* lu = UsesOf(cl, false)) { std::lock_guard<std::mutex> l0(lu->m); lu->u.clear(); }

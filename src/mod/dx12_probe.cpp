@@ -38,6 +38,7 @@ void D12ViewSnapshot(); void D12ViewWantSnapshots(bool on);
 extern int g_afr;
 unsigned g_bbW = 0, g_bbH = 0; void D12RenderSize(unsigned* w, unsigned* h);
 void D12VrsOnPresent(); void D12VrsOnSetRT(ID3D12GraphicsCommandList* cl, bool scene); void D12VrsOnReset(void* cl); void D12VrsReport(char* buf, size_t size); bool D12RtvSize(D3D12_CPU_DESCRIPTOR_HANDLE h, UINT64* w, UINT* ht);
+bool AerMvMatrices(int eye, float toGame[16], float toEye[16]); int g_dlssPerEye = 1;   // config DlssPerEye
 std::atomic<int> g_afrEyeNow{0}; int D12AfrEyeNow() { return g_afrEyeNow.load(std::memory_order_relaxed); }
 void D12ShadowHookDevice(ID3D12Device* d); void D12ShadowOnSetRT(void* cl, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* ds); bool D12ShadowSkip(void* cl); void D12ShadowOnClose(void* cl); void D12ShadowReport(char* buf, size_t size);
 void D12ViewOnExecute(void* cl); void D12ViewOnClose(void* cl); void D12ViewOnReset(void* cl); void D12ViewPickFrame(); void CameraInstallLate(); void HeadTrackReport(char* buf, size_t size);
@@ -271,13 +272,25 @@ unsigned Eval(PFN_Eval o, const char* which, ID3D12GraphicsCommandList* cl, cons
     // the shadow list gets a complete evaluate of the right eye's own feature, with the same resources.
     ID3D12GraphicsCommandList5* sh = cl ? D12Shadow(cl) : nullptr;
     NgxHandle* h2 = nullptr;
-    if (sh) { std::lock_guard<std::mutex> l(g_mu); auto it = g_eyeFeat.find(h); if (it != g_eyeFeat.end()) h2 = it->second; }
+    if (sh || g_afr) { std::lock_guard<std::mutex> l(g_mu); auto it = g_eyeFeat.find(h); if (it != g_eyeFeat.end()) h2 = it->second; }
     ++t_d12Mirror;
     // Both evaluates go through the foveated-DLSS module (dx12_fovdlss.cpp; passes straight through when it is off):
     // left eye = the game's feature on the game's list, right eye = the mod's feature on the shadow list.
     int eyeL = 0; if (g_afr) eyeL = D12AfrEyeNow();
     fovdlss::SetThreadEye(eyeL);
-    unsigned r = fovdlss::HostEvaluate((void*)o, cl, h, p, cb);
+    // Alternate-eye modes (AFR, Fast AER): the upscaler keeps a history, so each eye gets its own instance (the
+    // second feature made above), and its motion vectors are moved to that eye's own previous camera - the game's
+    // point into the other eye's frame (dx12_fovdlss.cpp). Config DlssPerEye = 0: one instance, the game's vectors.
+    const NgxHandle* use = h;
+    if (g_afr && g_dlssPerEye && !sh && h2 && cl) {
+        if (eyeL == 1) use = h2;
+        float tg[16], te[16];
+        // (test values: 2 = instance per eye with the game's vectors, 3 = the correction reversed)
+        if (AerMvMatrices(eyeL, tg, te) && g_dlssPerEye != 2) { if (g_dlssPerEye == 3) fovdlss::SetThreadMvEye(te, tg); else fovdlss::SetThreadMvEye(tg, te); }
+        static int said = 0; if (said < 1) { said++; LOGI("d12 NGX: alternate-eye frames - an upscaler instance per eye (right eye: handle %u), motion vectors per eye", h2->id); }
+    }
+    unsigned r = fovdlss::HostEvaluate((void*)o, cl, use, p, cb);
+    fovdlss::SetThreadMvEye(nullptr, nullptr);
     if (sh && h2) { fovdlss::SetThreadEye(1); unsigned r2 = fovdlss::HostEvaluate((void*)o, sh, h2, p, cb); if (NOk(r2)) s_eyeEval++; else { if (s_eyeEvalFail++ < 5) LOGW("d12 NGX: right-eye evaluate failed (0x%x)", r2); } }
     --t_d12Mirror;
     return r;

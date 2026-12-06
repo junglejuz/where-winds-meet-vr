@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include "log.h"
 #include "config.h"
@@ -39,6 +40,7 @@ bool D12DepthTake(ID3D11Texture2D** t, unsigned* w, unsigned* h, int* decode);
 extern float g_headWorldScale; extern int g_symmetricFov;
 int g_aerDebug = 0;        // config FastAerDebug: 1 = tint (orange: mirrored background, blue: the eye's own last frame, red: nothing found)
 int g_aerHistory = 1;      // config FastAerHistory: 0 = never use the eye's own last frame (test)
+int g_aerSeamless = 1;     // config FastAerSeamless: the seamless-edges pass
 float g_aerReach = 96.f;   // config FastAerGapReach: how far a gap looks sideways for a surface (px at 1920)
 
 namespace {
@@ -108,7 +110,9 @@ SamplerState FwdBil : register(s0);
     float4 oc = mul(DepthToOther, float4(ndc * w, Zd.x * w + Zd.y, w));
     if (oc.w <= 1e-6) return;
     float2 px = (oc.xy / oc.w * float2(0.5, -0.5) + 0.5) * OSize.xy;
-    uint key = asuint(min(oc.w, 1e7)); uint was;
+    // lowest bit of the key: 0 = the drawn picture has something clearly nearer right beside this pixel (the seam pass
+    // looks at those again; of equal distances the marked one wins)
+    uint key = (asuint(min(oc.w, 1e7)) & 0xFFFFFFFEu) | (nm < w * 0.75 ? 0u : 1u); uint was;
     int2 q0 = int2(floor(px - 0.5));
     [unroll] for (int k = 0; k < 4; k++) {
         int2 q = q0 + int2(k & 1, k >> 1);
@@ -148,6 +152,26 @@ float4 SampleSharp(Texture2D<float4> tx, float2 uv) {
     float4 a = tx.Load(int3(q, 0)), b = tx.Load(int3(q + int2(1, 0), 0)), c = tx.Load(int3(q + int2(0, 1), 0)), d = tx.Load(int3(q + int2(1, 1), 0));
     return clamp(r, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
 }
+// This eye's own last real frame at this pixel. Each history pixel is placed with its OWN depth: take the history depth
+// at the guess, project that point into this eye now, move the guess by the miss (recon.cpp 0.6.80 / 0.7.07 / 0.7.39).
+// hw = the distance of what the history shows there.
+bool HistSample(float2 uv, float dist, out float3 c, out float hw) {
+    c = 0; hw = 0;
+    if (Zo.w < 0.5) return false;
+    float4 hc = mul(OtherToHist, PointAt(uv, dist, Zo.xy));
+    if (hc.w <= 1e-6) return false;
+    float2 hu = ClipUv(hc);
+    [unroll] for (int it = 0; it < 4; it++) {
+        if (!Inside(hu)) return false;
+        float hd = Depth01(HistDepth.Load(int3(min(int2(hu * Opt.yz), int2(Opt.yz) - 1), 0)), Zh.z);
+        float4 oc2 = mul(HistToOther, PointAt(hu, WOf(hd, Zh.xy), Zh.xy));
+        if (oc2.w <= 1e-6) return false;
+        float2 miss = uv - ClipUv(oc2);
+        if (length(miss * OSize.xy) < 0.75) { hw = oc2.w; c = SampleSharp(Hist, hu).rgb; return true; }
+        hu += miss;
+    }
+    return false;
+}
 bool CellColour(int2 k, out float3 col, out float w) {   // the drawn picture at key cell k, at the cell's own distance
     col = 0; w = 0; uint kk = NearAt(k); if (kk == NONE) return false;
     w = asfloat(kk); float2 su;
@@ -159,19 +183,11 @@ bool CellColour(int2 k, out float3 col, out float w) {   // the drawn picture at
     float2 uv = (float2(t.xy) + 0.5) * OSize.zw;
     int2 kp = int2(t.xy);
     uint k = NearAt(kp);
-    float3 col = 0; int kind = 3; float dist = 1e7; bool have = false, gapDist = false; float2 su; int hidden = 0;
+    float3 col = 0; int kind = 3; float dist = 1e7; bool have = false, gapDist = false; float2 su;
     int bgDir = 0, bgDist = 0;
     if (k != NONE) {
         dist = asfloat(k); gapDist = true;
-        if (DrawnUv(uv, dist, su)) {
-            col = SampleSharp(Scene, su).rgb; kind = 0; have = true;
-            // Is this point really what the drawn eye shows at that place? A pixel of a close object that was moved with
-            // the background's depth (thin things the depth misses, anti-aliased edges) plugs the gap beside the object,
-            // and the object's own colour is then copied into it - a second outline beside the object. Where the drawn
-            // picture has something nearer at that place, this eye's own last frame is asked first.
-            float nm; float ws = PickW(Scene, DepthNow, Bil, min(int2(su * OSize.xy), int2(OSize.xy) - 1), nm);
-            if (ws < dist * 0.9) { have = false; hidden = 2; } else if (nm < dist * 0.75) hidden = 1;
-        }
+        if (DrawnUv(uv, dist, su)) { col = SampleSharp(Scene, su).rgb; kind = 0; have = true; }
     } else {
         // nothing landed here: the nearest surface on each side along the row (the eyes are side by side)
         uint kl = NONE, kr = NONE; int reach = (int)Zo.z, stride = max(1, (int)((uint)reach / 24u)), i = 1, firstL = 0, firstR = 0;
@@ -189,35 +205,15 @@ bool CellColour(int2 k, out float3 col, out float w) {   // the drawn picture at
             bgDir = kl != NONE ? -1 : 1; bgDist = kl != NONE ? firstL : firstR; dist = asfloat(kl != NONE ? kl : kr); gapDist = true;
         }
     }
-    const float3 seenCol = col;
-    if (!have || hidden == 1) {
-        have = false;
-        // this eye's own last real frame. Each history pixel is placed with its OWN depth: take the history depth at
-        // the guess, project that point into this eye now, move the guess by the miss (recon.cpp 0.6.80 / 0.7.07)
-        if (Zo.w > 0.5) {
-            float4 hc = mul(OtherToHist, PointAt(uv, dist, Zo.xy));
-            if (hc.w > 1e-6) {
-                float2 hu = ClipUv(hc); bool hok = false; float hw = 0;
-                [unroll] for (int it = 0; it < 4; it++) {
-                    if (!hok && Inside(hu)) {
-                        float hd = Depth01(HistDepth.Load(int3(min(int2(hu * Opt.yz), int2(Opt.yz) - 1), 0)), Zh.z);
-                        float4 oc2 = mul(HistToOther, PointAt(hu, WOf(hd, Zh.xy), Zh.xy));
-                        if (oc2.w > 1e-6) {
-                            float2 miss = uv - ClipUv(oc2);
-                            if (length(miss * OSize.xy) < 0.75) { hok = true; hw = oc2.w; }
-                            else hu += miss;
-                        }
-                    }
-                }
-                if (hok && (!gapDist || hw >= dist * 0.85)) { col = SampleSharp(Hist, hu).rgb; kind = 2; have = true; }
-            }
-        }
+    if (!have) {
+        // this eye's own last real frame
+        float3 hc; float hw;
+        if (HistSample(uv, dist, hc, hw) && (!gapDist || hw >= dist * 0.85)) { col = hc; kind = 2; have = true; }
         if (!have && bgDir != 0) {   // the background beside the gap, mirrored into it
             float3 c; float w;
             if (CellColour(kp + int2(bgDir * (2 * bgDist - 1), 0), c, w) && w >= dist * 0.9) { col = c; kind = 1; have = true; }
             else if (CellColour(kp + int2(bgDir * bgDist, 0), c, w)) { col = c; kind = 1; have = true; }
         }
-        if (!have && hidden != 0) { col = seenCol; kind = hidden == 1 ? 0 : 3; have = true; }
         if (!have) { col = Scene.SampleLevel(Bil, uv, 0).rgb; kind = 3; }
     }
     if (Opt.x > 0.5) {
@@ -227,12 +223,102 @@ bool CellColour(int2 k, out float3 col, out float w) {   // the drawn picture at
     if (Opt.x > 1.5) { float g = sqrt(saturate(1.5 / dist)); col = k == NONE ? float3(0.5, 0, 0) : float3(g, g, g); }   // debug 2: what the forward pass put here (distance; red = nothing)
     Result[t.xy] = float4(col, 1);
 }
+
+// ---- pass 3 (eye size): seamless infill edges - a pass of its own right after the resolve, same bindings (GOTGVR
+// 0.7.40 rule: never grow the resolve - it runs on every pixel; this one leaves at once on all but a few per cent).
+// It looks again at
+//  (a) narrow holes with the same surface on both sides, which the resolve filled from the drawn picture as a crack in
+//      that surface: when the drawn eye has something nearer at that place (a strand, a pole, a bow), the hole is the
+//      strip that thing HID - the copy drew a second thin object. -> this eye's last frame, else the surface's own
+//      colours from both sides, blended across the strip;
+//  (b) seen pixels beside a hole: they carry the drawn eye's edge mix (anti-aliasing, the upscaler's edge) - a thin
+//      outline along every infill edge. -> this eye's last frame when it shows the same surface (5 %), else the same
+//      surface a band further away from the hole (works while panning, when the history does not line up);
+//  (c) seen pixels the forward pass marked (something clearly nearer beside their source): when the drawn picture
+//      shows the nearer thing at their source, the pixel is a copy of that thing's colour in the gap beside it.
+bool HiddenInDrawn(float2 su, float wPoint) {
+    int2 q = min(int2(su * DSize.xy), int2(DSize.xy) - 1);
+    [unroll] for (int i = -1; i <= 1; i++) if (WCell(DepthNow, q + int2(i, 0)) < wPoint * 0.85) return true;
+    return false;
+}
+bool HoleBeside(int2 q) { return NearAt(q + int2(1, 0)) == NONE || NearAt(q - int2(1, 0)) == NONE || NearAt(q + int2(0, 1)) == NONE || NearAt(q - int2(0, 1)) == NONE; }
+[numthreads(8, 8, 1)] void seamfix(uint3 t : SV_DispatchThreadID) {
+    if (t.x >= (uint)OSize.x || t.y >= (uint)OSize.y) return;
+    int2 kp = int2(t.xy);
+    uint key = NearAt(kp);
+    uint kL = NearAt(kp - int2(1, 0)), kR = NearAt(kp + int2(1, 0)), kU = NearAt(kp - int2(0, 1)), kD = NearAt(kp + int2(0, 1));
+    bool hole = key == NONE;
+    bool seam = !hole && (kL == NONE || kR == NONE || kU == NONE || kD == NONE);
+    bool marked = !hole && (key & 1u) == 0u;
+    if (!hole && !seam && !marked) return;
+    float2 uv = (float2(t.xy) + 0.5) * OSize.zw;
+    float3 col = 0; int how = 0;   // 1 the eye's last frame, 2 from the drawn picture
+    if (hole) {
+        uint kl = NONE, kr = NONE; int fl = 0, fr = 0;
+        [unroll] for (int i = 1; i <= 5; i++) {
+            if (kl == NONE) { kl = NearAt(kp - int2(i, 0)); fl = i; }
+            if (kr == NONE) { kr = NearAt(kp + int2(i, 0)); fr = i; }
+        }
+        if (kl == NONE || kr == NONE || fl + fr > 6) return;
+        float dl = asfloat(kl), dr = asfloat(kr);
+        if (abs(dl - dr) > 0.03 * min(dl, dr)) return;
+        float dist = 0.5 * (dl + dr); float2 su;
+        float4 dc = mul(OtherToDrawn, PointAt(uv, dist, Zo.xy));
+        if (dc.w <= 1e-6) return;
+        su = ClipUv(dc);
+        if (!Inside(su) || !HiddenInDrawn(su, dc.w)) return;
+        float3 hc; float hw;
+        if (HistSample(uv, dist, hc, hw) && hw >= dist * 0.85) { col = hc; how = 1; }
+        else {
+            float3 cl, cr; float wl, wr;
+            bool okL = CellColour(kp - int2(fl, 0), cl, wl), okR = CellColour(kp + int2(fr, 0), cr, wr);
+            if (!okL && !okR) return;
+            if (!okL) cl = cr; if (!okR) cr = cl;
+            col = lerp(cl, cr, (float)fl / (float)max(fl + fr, 1)); how = 2;
+        }
+    } else {
+        float dist = asfloat(key); float2 su;
+        if (!DrawnUv(uv, dist, su)) return;
+        int hidden = 0;
+        if (marked) {
+            float nm; float ws = PickW(Scene, DepthNow, Bil, min(int2(su * OSize.xy), int2(OSize.xy) - 1), nm);
+            if (ws < dist * 0.9) hidden = 2; else if (nm < dist * 0.75) hidden = 1;
+        }
+        if (!seam && hidden == 0) return;
+        float3 hc; float hw;
+        if (HistSample(uv, dist, hc, hw) && (hidden != 0 ? hw >= dist * 0.85 : abs(hw - dist) <= 0.05 * dist)) { col = hc; how = 1; }
+        else if (seam || hidden == 2) {
+            // the same surface a band further AWAY from the hole, in the drawn picture, at this pixel's own place
+            // (recon.cpp 0.7.53). A marked pixel that is no seam looks to both sides.
+            int band = max(1, (int)(Opt.w + 0.5));
+            int2 away = int2((kL == NONE ? 1 : 0) - (kR == NONE ? 1 : 0), (kU == NONE ? 1 : 0) - (kD == NONE ? 1 : 0));
+            [unroll] for (int side = 0; side < 2; side++) {
+                if (how != 0) continue;
+                int2 dir = seam ? away : int2(side == 0 ? 1 : -1, 0);
+                if ((dir.x == 0 && dir.y == 0) || (seam && side == 1)) continue;
+                bool blocked = false;
+                [unroll] for (int s = 1; s <= 8; s++) {
+                    if (how != 0 || blocked || s > band + 3) continue;
+                    int2 q = kp + dir * s; uint kq = NearAt(q);
+                    if (kq == NONE || abs(asfloat(kq) - dist) > 0.03 * dist) { blocked = true; continue; }
+                    if (s < band || (kq & 1u) == 0u || HoleBeside(q)) continue;
+                    float2 sq;
+                    if (DrawnUv(uv + float2(dir * s) * OSize.zw, asfloat(kq), sq)) { col = SampleSharp(Scene, sq).rgb; how = 2; }
+                }
+            }
+        }
+    }
+    if (how == 0) return;
+    if (Opt.x > 0.5 && Opt.x < 1.5) col = lerp(col, how == 1 ? float3(0.1, 1, 0.3) : float3(1, 1, 0), 0.6);   // debug 1: green = seam from the last frame, yellow = from a band away
+    if (Opt.x > 1.5) return;
+    Result[t.xy] = float4(col, 1);
+}
 )";
 
 struct Cb { float depthToOther[16], otherToDrawn[16], otherToHist[16], histToOther[16]; float dSize[4], oSize[4], zd[4], zo[4], zh[4], opt[4]; };
 
 ID3D11Device* g_dev = nullptr; bool g_failed = false;
-ID3D11ComputeShader* g_csFwd = nullptr; ID3D11ComputeShader* g_csRes = nullptr; ID3D11Buffer* g_cb = nullptr; ID3D11SamplerState* g_samp = nullptr;
+ID3D11ComputeShader* g_csFwd = nullptr; ID3D11ComputeShader* g_csRes = nullptr; ID3D11ComputeShader* g_csSeam = nullptr; ID3D11Buffer* g_cb = nullptr; ID3D11SamplerState* g_samp = nullptr;
 struct Tex { ID3D11Texture2D* t = nullptr; ID3D11ShaderResourceView* srv = nullptr; ID3D11UnorderedAccessView* uav = nullptr; UINT w = 0, h = 0; DXGI_FORMAT f = DXGI_FORMAT_UNKNOWN; };
 Tex g_nearest, g_result;
 struct Eye {
@@ -243,6 +329,34 @@ Eye g_eye[2];
 uint64_t g_call = 0;
 std::atomic<uint64_t> s_made{0}, s_noView{0}, s_noDepth{0}, s_hist{0};
 double s_cpuMs = 0;
+std::atomic<uint64_t> s_seam{0};
+// GPU time per pass: timestamps around the passes, read back a few frames later (never waited for)
+struct QSet { ID3D11Query* dis = nullptr; ID3D11Query* ts[4] = {}; bool open = false, pending = false; };
+QSet g_q[4]; unsigned g_qi = 0; double s_gpuMs[3] = {}; uint64_t s_gpuN = 0;
+void Stamp(ID3D11DeviceContext* c, int i) {
+    QSet& q = g_q[g_qi & 3];
+    if (i == 0) {
+        // collect what is ready
+        for (auto& o : g_q) if (o.pending) {
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{}; UINT64 t[4] = {};
+            if (c->GetData(o.dis, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+            bool all = true; for (int k = 0; k < 4; ++k) if (c->GetData(o.ts[k], &t[k], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) all = false;
+            if (!all) continue;
+            o.pending = false;
+            if (!dj.Disjoint && dj.Frequency) { for (int k = 0; k < 3; ++k) s_gpuMs[k] += double(t[k + 1] - t[k]) * 1000.0 / double(dj.Frequency); s_gpuN++; }
+        }
+        if (q.pending) { q.open = false; return; }   // still waiting for this one: no timing this frame
+        if (!q.dis) {
+            D3D11_QUERY_DESC d{}; d.Query = D3D11_QUERY_TIMESTAMP_DISJOINT; g_dev->CreateQuery(&d, &q.dis);
+            d.Query = D3D11_QUERY_TIMESTAMP; for (auto& x : q.ts) g_dev->CreateQuery(&d, &x);
+        }
+        if (!q.dis || !q.ts[3]) { q.open = false; return; }
+        c->Begin(q.dis); q.open = true;
+    }
+    if (!q.open) return;
+    c->End(q.ts[i]);
+    if (i == 3) { c->End(q.dis); q.open = false; q.pending = true; g_qi++; }
+}
 
 bool MakeTex(Tex& x, UINT w, UINT h, DXGI_FORMAT f, bool uav, const char* what) {
     if (x.t && x.w == w && x.h == h && x.f == f) return true;
@@ -269,6 +383,7 @@ bool Init(ID3D11Device* dev) {
     };
     LARGE_INTEGER a, b, f; QueryPerformanceCounter(&a);
     if (!compile("forward", &g_csFwd) || !compile("resolve", &g_csRes)) return false;
+    if (!compile("seamfix", &g_csSeam)) { Rel(g_csSeam); LOGW("fast aer: the seamless-edges pass did not compile - infill edges without it"); }
     QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
     D3D11_BUFFER_DESC bd{}; bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     D3D11_SAMPLER_DESC sd{}; sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT; sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;
@@ -409,9 +524,12 @@ bool FastAerReconstruct(ID3D11Device* dev, ID3D11DeviceContext* c, ID3D11Texture
     cb.zo[0] = (float)v.zx; cb.zo[1] = (float)v.zy; cb.zo[2] = reach; cb.zo[3] = hist ? 1.f : 0.f;
     cb.zh[0] = (float)eo.zx; cb.zh[1] = (float)eo.zy; cb.zh[2] = (float)eo.decode;
     cb.opt[0] = (float)g_aerDebug; cb.opt[1] = (float)eo.depth.w; cb.opt[2] = (float)eo.depth.h;
+    // seam band (picture pixels): 1; with a smaller, jittered depth (an upscaler) its edge mix is several pixels wide: 4 depth cells
+    { float band = dw * 100 < fd.Width * 97 ? 4.f * fd.Width / dw : 1.f; cb.opt[3] = band > 5.f ? 5.f : band; }
     c->UpdateSubresource(g_cb, 0, nullptr, &cb, 0, 0);
 
     const UINT none[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    Stamp(c, 0);
     c->ClearUnorderedAccessViewUint(g_nearest.uav, none);
     ID3D11ShaderResourceView* nsr[5] = {}; ID3D11UnorderedAccessView* nua[1] = {};
     c->CSSetConstantBuffers(0, 1, &g_cb); c->CSSetSamplers(0, 1, &g_samp);
@@ -419,10 +537,14 @@ bool FastAerReconstruct(ID3D11Device* dev, ID3D11DeviceContext* c, ID3D11Texture
     { ID3D11ShaderResourceView* fi[2] = { ed.depth.srv, sceneSrv }; c->CSSetShaderResources(0, 2, fi); } c->CSSetUnorderedAccessViews(0, 1, &g_nearest.uav, nullptr);
     c->Dispatch((fd.Width + 7) / 8, (fd.Height + 7) / 8, 1);
     c->CSSetUnorderedAccessViews(0, 1, nua, nullptr); c->CSSetShaderResources(0, 2, nsr);
+    Stamp(c, 1);
     c->CSSetShader(g_csRes, nullptr, 0);
     ID3D11ShaderResourceView* in[5] = { g_nearest.srv, sceneSrv, hist ? histSrv : nullptr, hist ? eo.depth.srv : nullptr, ed.depth.srv };
     c->CSSetShaderResources(0, 5, in); c->CSSetUnorderedAccessViews(0, 1, &g_result.uav, nullptr);
     c->Dispatch((fd.Width + 7) / 8, (fd.Height + 7) / 8, 1);
+    Stamp(c, 2);
+    if (g_aerSeamless && g_csSeam) { c->CSSetShader(g_csSeam, nullptr, 0); c->Dispatch((fd.Width + 7) / 8, (fd.Height + 7) / 8, 1); s_seam++; }   // seamless edges: its own pass, same bindings
+    Stamp(c, 3);
     c->CSSetUnorderedAccessViews(0, 1, nua, nullptr); c->CSSetShaderResources(0, 5, nsr); c->CSSetShader(nullptr, nullptr, 0);
 
     // this frame becomes the drawn eye's history
@@ -437,13 +559,41 @@ bool FastAerReconstruct(ID3D11Device* dev, ID3D11DeviceContext* c, ID3D11Texture
     LARGE_INTEGER t1, f; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&f); s_cpuMs += double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(f.QuadPart);
     return true;
 }
+// Recording thread, the upscaler's evaluate of an alternate-eye frame (dx12_probe.cpp): the matrices that take a
+// pixel of the frame being recorded (uv, depth) to its place in the game's previous frame (the OTHER eye's) and in
+// this eye's own previous frame (two frames back) - for the per-eye motion vectors (dx12_fovdlss.cpp).
+bool D12ViewRecording(float cam[3], float vp[16]);
+bool AerMvMatrices(int eye, float toGame[16], float toEye[16]) {
+    struct Rec { View v; uint64_t seq = 0; ULONGLONG tick = 0; bool ok = false; };
+    static Rec rec[2]; static uint64_t seq = 0; static std::mutex mu;
+    float camF[3], vpF[16];
+    std::lock_guard<std::mutex> l(mu);
+    ++seq; eye &= 1;
+    View v;
+    if (!D12ViewRecording(camF, vpF) || !MakeView(camF, vpF, v)) { rec[eye].ok = false; return false; }
+    const ULONGLONG now = GetTickCount64();
+    const Rec& own = rec[eye]; const Rec& other = rec[eye ^ 1];
+    bool ok = own.ok && other.ok && other.seq + 1 == seq && own.seq + 2 == seq && now - own.tick < 300;
+    if (ok) {
+        double inv[16], T[16], m[16];
+        ok = Inv(v.unj, inv);
+        if (ok) {
+            Translate(v.cam[0] - other.v.cam[0], v.cam[1] - other.v.cam[1], v.cam[2] - other.v.cam[2], T); Mul(other.v.unj, T, m); Mul(m, inv, m); ToF(m, toGame);
+            Translate(v.cam[0] - own.v.cam[0], v.cam[1] - own.v.cam[1], v.cam[2] - own.v.cam[2], T); Mul(own.v.unj, T, m); Mul(m, inv, m); ToF(m, toEye);
+        }
+    }
+    rec[eye].v = v; rec[eye].seq = seq; rec[eye].tick = now; rec[eye].ok = true;
+    return ok;
+}
 void FastAerReset() { g_eye[0].ok = g_eye[1].ok = false; }
 void FastAerReport() {
     const uint64_t n = s_made.exchange(0), nv = s_noView.exchange(0), nd = s_noDepth.exchange(0), h = s_hist.exchange(0);
     if (!n && !nv && !nd) return;
-    LOGI("fast aer: %llu eyes rebuilt (%llu with the eye's own last frame), %.2f ms on the render thread each | not rebuilt: %llu no view, %llu no depth",
-         (unsigned long long)n, (unsigned long long)h, n ? s_cpuMs / n : 0.0, (unsigned long long)nv, (unsigned long long)nd);
-    s_cpuMs = 0;
+    const uint64_t sm = s_seam.exchange(0); const double gn = s_gpuN ? (double)s_gpuN : 1.0;
+    LOGI("fast aer: %llu eyes rebuilt (%llu with the eye's own last frame, %llu with the seamless-edges pass), %.2f ms on the render thread each | GPU: forward %.2f ms, resolve %.2f ms, seamless edges %.2f ms (%llu samples) | not rebuilt: %llu no view, %llu no depth",
+         (unsigned long long)n, (unsigned long long)h, (unsigned long long)sm, n ? s_cpuMs / n : 0.0, s_gpuMs[0] / gn, s_gpuMs[1] / gn, s_gpuMs[2] / gn, (unsigned long long)s_gpuN,
+         (unsigned long long)nv, (unsigned long long)nd);
+    s_cpuMs = 0; s_gpuMs[0] = s_gpuMs[1] = s_gpuMs[2] = 0; s_gpuN = 0;
 }
 
 } // namespace so6vr

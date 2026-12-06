@@ -24,6 +24,7 @@ Config GetConfig();
 void Install();                         // background: waits for _nvngx.dll, hooks D3D12 Create / Evaluate / Release
 void SetConfig(const Config& c);
 void SetEyeCenter(int eye, float u, float v);   // fovea centre in output uv (0..1) per eye (projection centre of the lens)
+void SetThreadMvEye(const float* toGame, const float* toEye);   // host: current clip -> the game's previous clip / this eye's own previous clip for the evaluate about to run on this thread (null = off)
 void SetThreadEye(int eye);             // host: eye of the DLSS evaluate about to run on this thread (-1 unknown)
 void Report();                          // 10 s stats into the host log
 bool LastRenderSize(unsigned& w, unsigned& h);   // render (input) size of the last DLSS-SR evaluate

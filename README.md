@@ -3,7 +3,7 @@
 A native VR mod for **Where Winds Meet** (NetEase, Messiah engine), DirectX 12. Real stereo for both eyes, head
 tracking, the game's HUD on a panel in front of you, DLSS with foveation. OpenXR.
 
-Status: **test builds** (current: 0.10.35-dx12). It is an online game with an account; the mod is a DLL the game
+Status: **test builds** (current: 0.10.36-dx12). It is an online game with an account; the mod is a DLL the game
 loads and it does not touch the network or the game's files, but use it at your own risk.
 
 ## Install (players)
