@@ -132,3 +132,26 @@ frame-generation rules.
 nothing found), 2 = the distance map; `FastAerHistory = 0` never use the last frame; `FastAerGapReach` (px at 1920,
 default 96); `FastAerDepthTrace = N` logs the depth candidates of N frames. `dump.now` writes two frames in a row
 (`eye_left.bmp` / `eye_right.bmp`, then `*_2.bmp`): each eye once drawn and once rebuilt.
+
+## 0.10.38 - 0.10.40: merge with main, the name "Stereo Rebuild", the alternate-eye slowdown
+
+- **Name.** The mode is called "Stereo Rebuild" in the menus (0.10.39). Config: `RenderMode = StereoRebuild`;
+  `FastAER` is still accepted. Code and file names keep "Fast AER".
+- **Merged from main (0.10.38):** junglejuz's PR #1 (HAGS: follow the off-screen buffers behind the frame-generation
+  plugin, `FollowWrapperBuffers`, docs/HAGS.md) and PR #2 (native stereo: right-eye DLSS motion vectors
+  `RightEyeMotionFix` 4 / 2 / 0, grass bending map `RightEyeGrassFix`). Both fixes are on the panel's Debug page.
+  The right-eye motion pass runs on two-pass frames only (`fovdlss::SetThreadTwoPass`): as merged it would also have
+  fired on right-eye frames of the alternate-eye modes. It is not active with foveated DLSS.
+  Test 279 (test PC, HAGS off): Native 35.7 fps with the fixes on and off, AFR 71, Stereo Rebuild 67; "d12 wrapper:
+  not wrapped"; "grass map: the right eye reuses 2 of 3 256x256 targets".
+- **AFR / Stereo Rebuild slow on the user's PC (30 - 37 fps, Native 51, CPU and GPU nearly idle).** Not reproducible
+  on the test PC. The user bisected the builds: 0.10.21c fast, 0.10.21d slow. 0.10.21d added `D12SceneScan`
+  (dx12_scene.cpp, "which camera draws the scene"). Without the two-pass mode's constant snapshots it read the
+  frame's regions (about 2.2 MB) out of write-combined upload memory with ordinary loads, every second frame - the
+  stage 4 trap again. 0.10.40: streaming loads (`D12StreamCopy`), every 4th frame unless another camera has the
+  scene, and a "scene check cost:" log line (test 280, test PC: 1.6 ms per look; AFR 75 fps with the check on and
+  off). The user confirmed 0.10.40 in the headset ("works pretty well").
+  Lesson: anything that reads the game's constants at Present must go through the snapshots or streaming loads, in
+  every mode - and compare frame rates on the user's PC, the test PC's upload memory reads far faster.
+- **HAGS warning (after 0.10.40, next build):** the red banner shows only when HAGS is on and the buffers are not
+  followed (90 s after start, or `FollowWrapperBuffers = 0`), and goes away when the follow starts.
