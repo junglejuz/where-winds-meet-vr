@@ -112,7 +112,7 @@ void Register() {
     const bool showMono = g_modeStr == "Mono";
     std::vector<std::string> modes = showMono ? std::vector<std::string>{"Flat", "Mono", "Native", "FastAER", "AFR"} : std::vector<std::string>{"Flat", "Native", "FastAER", "AFR"};
     auto& mode = o.AddChoice("View", "RenderMode", "Render mode", &g_modeStr, modes,
-        "Flat: virtual screen. Native: both eyes rendered every frame.\nFast AER: one eye rendered per frame, the other rebuilt from it - both eyes new every\nframe at about the cost of one. Alternate eye: one eye per frame, the other keeps its\nlast picture.",
+        "Flat: virtual screen. Native: both eyes rendered every frame.\nStereo Rebuild: much faster full-frame AER (one eye rendered per frame, the other rebuilt\nfrom it), but may have some artifacts. Alternate eye: one eye per frame, the other keeps\nits last picture.",
         [] {
             int m = g_modeStr == "Flat" ? Config::Flat : g_modeStr == "Mono" ? Config::Mono : Config::Native;
             g_afr = g_modeStr == "AFR" ? 1 : g_modeStr == "FastAER" ? 2 : 0;
@@ -120,8 +120,8 @@ void Register() {
             g_config.activeMode = m;
             LOGI("menu: render mode -> %s", g_modeStr.c_str());
         });
-    mode.choiceLabels = showMono ? std::vector<std::string>{"Flat screen", "Mono (head-tracked)", "Native stereo", "Fast AER", "Alternate eye (AFR)"}
-                                    : std::vector<std::string>{"Flat screen", "Native stereo", "Fast AER", "Alternate eye (AFR)"};
+    mode.choiceLabels = showMono ? std::vector<std::string>{"Flat screen", "Mono (head-tracked)", "Native stereo", "Stereo Rebuild", "Alternate eye (AFR)"}
+                                    : std::vector<std::string>{"Flat screen", "Native stereo", "Stereo Rebuild", "Alternate eye (AFR)"};
 
     o.AddFloat("View", "WorldScale", "World scale", &c.worldScale, 0.05f, 10.0f, 0.05f, 2,
         "1 = real-world scale for head movement and eye separation.\nLarger values exaggerate depth and head movement.");
@@ -272,15 +272,15 @@ void Register() {
     vrkit::record::RegisterMenuPage("Debug", modDir.c_str(), [] { LOGI("menu: 'Open the log folder and quit the game' - the game is ended on purpose"); },
         [](const char* page) { vrkit::Options::Get().AddInt(page, "StatsIntervalSec", "Log statistics every (s)", &g_config.statsIntervalSec, 0, 120, 5,
                 "Seconds between performance lines in wwmvr.log (0 = off).");
-            { vrkit::Options::Get().AddInt(page, "FastAerSeamless", "Fast AER: seamless infill edges", &g_aerSeamless, 0, 1, 1,
+            { vrkit::Options::Get().AddInt(page, "FastAerSeamless", "Stereo Rebuild: seamless infill edges", &g_aerSeamless, 0, 1, 1,
                 "1 = the seamless-edges pass (thin objects are not doubled, no outline where the rebuilt\narea meets the real picture). 0 = off, to compare.");
-              vrkit::Options::Get().AddInt(page, "DlssPerEye", "AFR / Fast AER: DLSS history per eye", &g_dlssPerEye, 0, 1, 1,
+              vrkit::Options::Get().AddInt(page, "DlssPerEye", "AFR / Stereo Rebuild: DLSS history per eye", &g_dlssPerEye, 0, 1, 1,
                 "1 = each eye has its own DLSS instance and its motion vectors point into that eye's own\nlast frame. 0 = one shared instance with the game's vectors, to compare.");
               vrkit::Options::Get().AddInt(page, "RightEyeMotionFix", "Native: right-eye DLSS motion fix", &fovdlss::g_camMv, 0, 4, 2,
                 "Native stereo with DLSS: 4 = the right eye gets its own motion vectors (camera motion +\nthe left eye's object motion), 2 = camera motion only, 0 = the game's vectors as before.");
               vrkit::Options::Get().AddInt(page, "RightEyeGrassFix", "Native: right eye reuses grass map", &g_grassFix, 0, 1, 1,
                 "1 = the right eye reuses the left eye's grass bending map (grass round the character is\nnot bent twice). 0 = off, as before.");
-              vrkit::Options::Get().AddInt(page, "FastAerDebug", "Fast AER: show rebuilt areas", &g_aerDebug, 0, 2, 1,
+              vrkit::Options::Get().AddInt(page, "FastAerDebug", "Stereo Rebuild: show rebuilt areas", &g_aerDebug, 0, 2, 1,
                 "1 = tint what was filled in: blue = from the eye's own last frame, orange = background\nmirrored in, green / yellow = seam pixels, red = nothing found. 2 = distance map."); }
             vrkit::Options::Get().AddAction(page, "Write pictures (F11)", [] { g_dumpKey = true; LOGI("menu: dump requested"); },
             "Writes both eye images and the HUD image into the mod folder\n(dumpNN_*.bmp). Use it while the picture is wrong.");

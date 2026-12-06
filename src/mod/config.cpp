@@ -42,7 +42,7 @@ static const char* kDefaultConfig =
     "#   Flat   = a flat virtual screen in front of you\n"
     "#   Native = full per-eye stereo (each eye rendered separately)\n"
     "#   AFR    = alternate-eye stereo: one eye per game frame (about twice the frame rate, each eye at half of it)\n"
-    "#   FastAER = one eye drawn per game frame, the other rebuilt from it (both eyes new every frame at about the cost of one)\n"
+    "#   StereoRebuild = (menu: Stereo Rebuild; FastAER also accepted) one eye drawn per game frame, the other rebuilt from it (both eyes new every frame at about the cost of one)\n"
     "# The title screen always uses the flat screen.\n"
     "# Hotkeys in game: F8 switches between Flat and this mode, F9 recentres the view.\n"
     "RenderMode = Native\n"
@@ -345,7 +345,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "DumpExeAfterSec")) { extern int g_dumpExeAfterSec; g_dumpExeAfterSec = iv; }
         else if (EqNoCase(key, "RenderMode")) {
             extern int g_afr;
-            if (EqNoCase(val, "FastAER") || EqNoCase(val, "Fast AER") || EqNoCase(val, "FastAFR")) { g_config.renderMode = Config::Native; g_afr = 2; }
+            if (EqNoCase(val, "StereoRebuild") || EqNoCase(val, "Stereo Rebuild") || EqNoCase(val, "FastAER") || EqNoCase(val, "Fast AER") || EqNoCase(val, "FastAFR")) { g_config.renderMode = Config::Native; g_afr = 2; }
             else if (EqNoCase(val, "AFR") || EqNoCase(val, "AER")) { g_config.renderMode = Config::Native; g_afr = 1; }
             else if (EqNoCase(val, "Native")) { g_config.renderMode = Config::Native; g_afr = 0; }
             else if (EqNoCase(val, "Flat"))   g_config.renderMode = Config::Flat;
