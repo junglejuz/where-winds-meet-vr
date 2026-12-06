@@ -37,7 +37,8 @@ std::vector<Shadow*> g_pool;                    // free
 std::vector<Shadow*> g_busy;                    // executed, waiting for the GPU
 std::unordered_map<void*, bool> g_everReset;    // game lists that have been reset at least once (not static)
 struct Call { std::vector<ID3D12CommandList*> lists; std::vector<Shadow*> shadows; };
-std::vector<Call> g_calls; bool g_callsBroken = false; std::atomic<bool> g_newFrame{false};
+std::vector<Call> g_calls; bool g_callsBroken = false; ID3D12CommandQueue* g_callsQueue = nullptr;   // g_callsQueue: where the collected lists ran
+ std::atomic<bool> g_newFrame{false};
 std::vector<Shadow*> g_taken; std::vector<ID3D12CommandList*> g_takenStatic;
 ID3D12Fence* g_fence = nullptr;
 ID3D12Device* g_dev = nullptr;
@@ -159,6 +160,10 @@ void D12MirrorOnClose(ID3D12GraphicsCommandList* cl) {
 }
 
 void D12MirrorNewFrame() { g_newFrame = true; }
+// The game's frame queue changed (off-screen wrapper follow, dx12_bridge.cpp): the lists collected so far ran on the OLD
+// queue - possibly the swap chain's, with copies into its buffers - and must not be replayed on the new one (session 3:
+// replaying the wrapper's copy list on the game's queue removed the device). The right eye skips this one frame.
+void D12MirrorDiscardFrame() { std::lock_guard<std::mutex> l(g_mu); g_callsBroken = true; }
 
 void D12MirrorOnExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists, bool swapchainQueue) {
     std::lock_guard<std::mutex> l(g_mu);
@@ -166,6 +171,7 @@ void D12MirrorOnExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const*
         for (auto& c : g_calls) for (size_t k = 0; k < c.shadows.size(); ++k) { if (c.shadows[k]) Recycle(c.shadows[k], 0); else c.lists[k]->Release(); }
         g_calls.clear(); g_callsBroken = false;
     }
+    if (swapchainQueue) { if (g_calls.empty()) g_callsQueue = q; else if (g_callsQueue != q) g_callsBroken = true; }
     Call c;
     for (UINT i = 0; i < n; ++i) {
         auto it = g_cur.find(lists[i]);
@@ -186,6 +192,8 @@ void D12MirrorOnExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const*
     g_gen.fetch_add(1, std::memory_order_release);
 }
 
+// The queue the collected frame ran on (the right-eye pass replays it on that queue only).
+ID3D12CommandQueue* D12MirrorFrameQueue() { std::lock_guard<std::mutex> l(g_mu); return g_callsQueue; }
 bool D12MirrorTakeFrame(std::vector<std::vector<ID3D12CommandList*>>& calls) {
     std::lock_guard<std::mutex> l(g_mu);
     calls.clear();

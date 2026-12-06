@@ -17,6 +17,7 @@
 #include "dx12_mirror.h"
 #include "fovdlss.h"
 #include "config.h"
+#include <algorithm>
 
 struct ID3D11Resource;
 
@@ -37,15 +38,19 @@ void D12CopyNote(ID3D12Resource* d, ID3D12Resource* s); void D12CopyLogFrame();
 void D12ViewSnapshot(); void D12ViewWantSnapshots(bool on);
 extern int g_afr;
 unsigned g_bbW = 0, g_bbH = 0; void D12RenderSize(unsigned* w, unsigned* h);
+bool D12RtvInfo(D3D12_CPU_DESCRIPTOR_HANDLE h, void** res, unsigned* fmt, UINT64* w, UINT* ht);
+int g_grassFix = 1;   // config RightEyeGrassFix (grass map, below)
 void D12VrsOnPresent(); void D12VrsOnSetRT(ID3D12GraphicsCommandList* cl, bool scene); void D12VrsOnReset(void* cl); void D12VrsReport(char* buf, size_t size); bool D12RtvSize(D3D12_CPU_DESCRIPTOR_HANDLE h, UINT64* w, UINT* ht);
 bool AerMvMatrices(int eye, float toGame[16], float toEye[16]); int g_dlssPerEye = 1;   // config DlssPerEye
 std::atomic<int> g_afrEyeNow{0}; int D12AfrEyeNow() { return g_afrEyeNow.load(std::memory_order_relaxed); }
 void D12ShadowHookDevice(ID3D12Device* d); void D12ShadowOnSetRT(void* cl, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* ds); bool D12ShadowSkip(void* cl); void D12ShadowOnClose(void* cl); void D12ShadowReport(char* buf, size_t size);
+void D12WrapOnExecute(ID3D12CommandQueue* q, void* cl); void D12WrapAfterPresentQueueExecute(ID3D12CommandQueue* q); void D12WrapUpdate(); ID3D12CommandQueue* D12WrapGameQueue(); void D12WrapReport(char* buf, size_t size);   // dx12_bridge.cpp
 void D12ViewOnExecute(void* cl); void D12ViewOnClose(void* cl); void D12ViewOnReset(void* cl); void D12ViewPickFrame(); void CameraInstallLate(); void HeadTrackReport(char* buf, size_t size);
 
 namespace {
 
-ID3D12CommandQueue* g_queue = nullptr;
+ID3D12CommandQueue* g_queue = nullptr;          // the queue the game submits its frame on (swap chain's queue, or the wrapper-follow's game queue)
+ID3D12CommandQueue* g_presentQueue = nullptr;   // the queue the presented swap chain was created on
 ID3D12Device* g_dev = nullptr;
 
 // ---- per-list recording statistics -------------------------------------------------------------------------
@@ -89,14 +94,51 @@ PFN_Close o_Close = nullptr; PFN_Reset o_Reset = nullptr; PFN_DrawI o_DrawI = nu
 PFN_Dispatch o_Dispatch = nullptr; PFN_Viewports o_Viewports = nullptr; PFN_OMSetRT o_OMSetRT = nullptr;
 PFN_CopyRes o_CopyRes = nullptr; PFN_ExecInd o_ExecInd = nullptr;
 std::atomic<bool> g_listHooked{false};
+// ---- Grass map: the game bends the grass round the player through a small picture it updates every frame - two
+// 256 x 256 R16G16B16A16_FLOAT render targets, each drawn ~1.5x as often as a third one of that kind (which feeds the
+// screen-space reflections and must stay per eye). The right eye's replay drew them a second time, so the grass round the
+// character was bent twice: it shimmered and did not fuse, in native stereo only. The right eye now reuses the left eye's
+// map: draws into those two targets are left out of the shadow lists. They are found from the draw counts of the last
+// 10 s (GrassMapReport), so nothing depends on creation order. RightEyeGrassFix = 0 turns it off.
+thread_local void* t_gmList = nullptr; thread_local int t_gmId = -1;
+const int kGmMax = 64;
+std::mutex g_gmMu; std::unordered_map<void*, int> g_gmIds; int g_gmNext = 0;
+std::atomic<uint32_t> s_gmDraws[kGmMax]; std::atomic<bool> g_gmSkip[kGmMax]; std::atomic<uint64_t> s_gmLeftOut{0};
+void GrassMapOnSetRT(void* c, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rt) {
+    int id = -1; void* res = nullptr; unsigned fmt = 0; UINT64 w = 0; UINT h = 0;
+    if (n >= 1 && rt && D12RtvInfo(rt[0], &res, &fmt, &w, &h) && w == 256 && h == 256 && fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        std::lock_guard<std::mutex> l(g_gmMu);
+        auto it = g_gmIds.find(res);
+        if (it == g_gmIds.end() && g_gmNext < kGmMax) it = g_gmIds.emplace(res, g_gmNext++).first;
+        if (it != g_gmIds.end()) id = it->second;
+    }
+    t_gmList = c; t_gmId = id;
+}
+bool GrassMapSkip(void* c) {
+    if (t_gmList != c || t_gmId < 0) return false;
+    s_gmDraws[t_gmId]++;
+    if (!g_grassFix || !g_gmSkip[t_gmId].load(std::memory_order_relaxed)) return false;
+    s_gmLeftOut++; return true;
+}
+void GrassMapReport() {
+    static DWORD t0 = 0; DWORD now = GetTickCount(); if (now - t0 < 10000) return; t0 = now;
+    uint32_t d[kGmMax]; int n = 0; uint32_t mn = UINT32_MAX;
+    { std::lock_guard<std::mutex> l(g_gmMu); n = g_gmNext; }
+    int seen = 0;
+    for (int i = 0; i < n; ++i) { d[i] = s_gmDraws[i].exchange(0); if (d[i]) { seen++; mn = std::min(mn, d[i]); } }
+    int marked = 0;
+    for (int i = 0; i < n; ++i) { const bool m = seen >= 2 && d[i] && d[i] * 10 >= mn * 12; g_gmSkip[i] = m; marked += m; }
+    if (seen) LOGI("grass map: the right eye reuses %d of %d 256x256 targets (%llu draws left out in 10 s, RightEyeGrassFix %d)",
+                   marked, seen, (unsigned long long)s_gmLeftOut.exchange(0), g_grassFix);
+}
 // This frame's submissions on the swapchain's queue, in order, for the second (right-eye) pass.
 std::mutex g_callMu; std::vector<std::vector<ID3D12CommandList*>> g_frameCalls; std::vector<void*> g_frameLists; bool g_frameReset = false;
 std::atomic<bool> g_newFrame{false};   // a Present has happened: the next submission starts a new frame
 
-void STDMETHODCALLTYPE hk_DrawI(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, UINT e) { D12_PASS(o_DrawI(c, a, b, d, e)); Stat(c)->draws++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_DrawI(c, a, b, d, e); if (!D12ShadowSkip(c)) D12_MIRROR(c, DrawInstanced(a, b, d, e)); }
-void STDMETHODCALLTYPE hk_DrawII(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, INT e, UINT f) { D12_PASS(o_DrawII(c, a, b, d, e, f)); Stat(c)->draws++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_DrawII(c, a, b, d, e, f); if (!D12ShadowSkip(c)) D12_MIRROR(c, DrawIndexedInstanced(a, b, d, e, f)); }
+void STDMETHODCALLTYPE hk_DrawI(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, UINT e) { D12_PASS(o_DrawI(c, a, b, d, e)); Stat(c)->draws++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_DrawI(c, a, b, d, e); if (!D12ShadowSkip(c) && !GrassMapSkip(c)) D12_MIRROR(c, DrawInstanced(a, b, d, e)); }
+void STDMETHODCALLTYPE hk_DrawII(ID3D12GraphicsCommandList* c, UINT a, UINT b, UINT d, INT e, UINT f) { D12_PASS(o_DrawII(c, a, b, d, e, f)); Stat(c)->draws++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_DrawII(c, a, b, d, e, f); if (!D12ShadowSkip(c) && !GrassMapSkip(c)) D12_MIRROR(c, DrawIndexedInstanced(a, b, d, e, f)); }
 void STDMETHODCALLTYPE hk_Dispatch(ID3D12GraphicsCommandList* c, UINT x, UINT y, UINT z) { D12_PASS(o_Dispatch(c, x, y, z)); Stat(c)->dispatches++; o_Dispatch(c, x, y, z); D12_MIRROR(c, Dispatch(x, y, z)); }
-void STDMETHODCALLTYPE hk_ExecInd(ID3D12GraphicsCommandList* c, ID3D12CommandSignature* s, UINT n, ID3D12Resource* a, UINT64 ao, ID3D12Resource* b, UINT64 bo) { D12_PASS(o_ExecInd(c, s, n, a, ao, b, bo)); Stat(c)->indirect++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_ExecInd(c, s, n, a, ao, b, bo); if (!D12ShadowSkip(c)) D12_MIRROR(c, ExecuteIndirect(s, n, a, ao, b, bo)); }
+void STDMETHODCALLTYPE hk_ExecInd(ID3D12GraphicsCommandList* c, ID3D12CommandSignature* s, UINT n, ID3D12Resource* a, UINT64 ao, ID3D12Resource* b, UINT64 bo) { D12_PASS(o_ExecInd(c, s, n, a, ao, b, bo)); Stat(c)->indirect++; D12HudBeforeDraw(c); D12DepthOnDraw(c); o_ExecInd(c, s, n, a, ao, b, bo); if (!D12ShadowSkip(c) && !GrassMapSkip(c)) D12_MIRROR(c, ExecuteIndirect(s, n, a, ao, b, bo)); }
 void STDMETHODCALLTYPE hk_Viewports(ID3D12GraphicsCommandList* c, UINT n, const D3D12_VIEWPORT* v) {
     D12_PASS(o_Viewports(c, n, v));
     if (n && v) { ListStat* s = Stat(c); uint32_t w = (uint32_t)v[0].Width, h = (uint32_t)v[0].Height; s->vpN++;
@@ -112,6 +154,7 @@ void STDMETHODCALLTYPE hk_OMSetRT(ID3D12GraphicsCommandList* c, UINT n, const D3
     const D3D12_CPU_DESCRIPTOR_HANDLE* rt2 = D12HudOnSetRT(c, n, rt, &sub, ds, &gameToo);   // UI layer: after the UI started, back-buffer binds go to the UI texture
     o_OMSetRT(c, n, gameToo ? rt2 : rt, single, ds);
     D12ShadowOnSetRT(c, n, ds); D12DepthOnSetRT(c, n, ds);
+    GrassMapOnSetRT(c, n, rt);
     {   // foveated rendering: on for colour targets of the scene's render size, off for everything else
         bool scene = false;
         if (g_config.fovRender > 0 && n >= 1 && rt) { UINT64 w = 0; UINT h = 0; unsigned rw = 0, rh = 0; if (D12RtvSize(rt[0], &w, &h)) { D12RenderSize(&rw, &rh); scene = rw && w == rw && h == rh && !(w == g_bbW && h == g_bbH); } }
@@ -172,6 +215,7 @@ void STDMETHODCALLTYPE hk_ECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* 
     { std::lock_guard<std::mutex> l(g_tidMu); g_eclTid[GetCurrentThreadId()]++; }
     if (tr) LOGI("d12 trace: ExecuteCommandLists queue %p%s, %u lists, thread %lu", q, q == g_queue ? " (swapchain queue)" : "", n, GetCurrentThreadId());
     for (UINT i = 0; i < n; ++i) {
+        D12WrapOnExecute(q, lists[i]);
         D12ViewOnExecute(lists[i]); D12HudOnExecute(lists[i]); D12HistOnExecute(lists[i]); D12DepthOnExecute(lists[i]);
         ListStat s; bool known = false;
         {   std::lock_guard<std::mutex> l(g_mu);
@@ -185,6 +229,7 @@ void STDMETHODCALLTYPE hk_ECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* 
     }
     D12ViewSnapshot();   // copies of the constants these lists bound, before the game can reuse the memory
     o_ECL(q, n, lists);
+    if (q == g_presentQueue && q != g_queue) D12WrapAfterPresentQueueExecute(q);   // wrapped: mark the wrapper's copy for the game's queue to wait on
 }
 
 // ---- NGX (DLSS) ----------------------------------------------------------------------------------------------
@@ -277,7 +322,7 @@ unsigned Eval(PFN_Eval o, const char* which, ID3D12GraphicsCommandList* cl, cons
     // Both evaluates go through the foveated-DLSS module (dx12_fovdlss.cpp; passes straight through when it is off):
     // left eye = the game's feature on the game's list, right eye = the mod's feature on the shadow list.
     int eyeL = 0; if (g_afr) eyeL = D12AfrEyeNow();
-    fovdlss::SetThreadEye(eyeL);
+    fovdlss::SetThreadEye(eyeL); fovdlss::SetThreadTwoPass(sh != nullptr);
     // Alternate-eye modes (AFR, Fast AER): the upscaler keeps a history, so each eye gets its own instance (the
     // second feature made above), and its motion vectors are moved to that eye's own previous camera - the game's
     // point into the other eye's frame (dx12_fovdlss.cpp). Config DlssPerEye = 0: one instance, the game's vectors.
@@ -354,6 +399,8 @@ void D12OnSwapChain(IUnknown* dev, IDXGISwapChain* sc) {
     bool first = !g_d12.exchange(true);
     if (g_queue) g_queue->Release();
     g_queue = q;
+    if (g_presentQueue) g_presentQueue->Release();
+    g_presentQueue = q; q->AddRef();
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
     q->GetDevice(__uuidof(ID3D12Device), (void**)&g_dev);
     D12HudHookDevice(g_dev); D12ShadowHookDevice(g_dev); D12HudBackBuffers(sc);
@@ -373,6 +420,11 @@ void D12OnPresent(IDXGISwapChain* sc) {
     D12MirrorNewFrame();
     { const bool twoPass = g_config.activeMode == Config::Native && !g_afr; D12MirrorEnable(twoPass); extern int g_d12Snap; D12ViewWantSnapshots(twoPass && g_d12Snap); }
     D12ViewPickFrame();            // this frame's camera, for the head-pose match in XrOnPresent
+    {   // off-screen wrapper (dx12_bridge.cpp): the game's queue is the one that executes its frame, not the swap chain's
+        D12WrapUpdate();
+        ID3D12CommandQueue* want = D12WrapGameQueue(); if (!want) want = g_presentQueue;
+        if (want && want != g_queue) { void D12MirrorDiscardFrame(); D12MirrorDiscardFrame(); { std::lock_guard<std::mutex> l(g_callMu); g_frameReset = true; } want->AddRef(); ID3D12CommandQueue* old = g_queue; g_queue = want; if (old) old->Release(); LOGI("d12: the game's frame queue is now %p (%s)", (void*)want, want == g_presentQueue ? "the swap chain's own queue" : "followed: another queue than the swap chain's"); }
+    }
     { void D12SceneScan(); D12SceneScan(); }   // does another camera than the head-tracked one draw the scene? (dx12_scene.cpp)
     D12HistFrameEnd(g_dev, g_config.activeMode == Config::Native && !g_afr);
     g_aerWanted = (g_config.activeMode == Config::Native && g_afr == 2) ? 1 : 0; D12DepthPick(g_dev);   // Fast AER: the frame's scene depth (dx12_depth.cpp)
@@ -385,6 +437,7 @@ void D12OnPresent(IDXGISwapChain* sc) {
         fc.enabled = g_config.fovDlss && HeadTrackedMode(); fc.width = fc.height = g_config.fovDlssSize; fc.debugBorder = g_config.fovDlssBorder; fc.periphDlss = false; fc.centrePreset = (unsigned)g_config.dlssPreset; fc.periphTaa = true;
         fovdlss::SetConfig(fc);
     }
+    GrassMapReport();
     if ((f % 30) == 15) {   // test hook: "live.txt" in the mod folder = config keys applied now (as in DX11 mode)
         std::wstring p = ModDir() + L"\\live.txt";
         if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) { if (LoadConfigPath(p, false)) LOGI("live.txt applied"); DeleteFileW(p.c_str()); }
@@ -420,7 +473,7 @@ void D12OnPresent(IDXGISwapChain* sc) {
         { char br[700]; void D12BridgeReport(char*, size_t); void XrReport(char*, size_t); D12BridgeReport(br, 160); size_t l = strlen(br); snprintf(br + l, sizeof(br) - l, " | "); l = strlen(br); XrReport(br + l, sizeof(br) - l); LOGI("%s", br); }
         LOGI("d12 stats: %.1f fps | per frame: %.1f ExecuteCommandLists, %.1f lists (%.1f not seen recording), %.0f draws, %.1f dispatches, %.1f RT binds, %.2f NGX evaluates | %s | lists open %zu, closed-not-executed %zu",
              fr * 1000.0 / double(now - lastTick), ecl / fr, ls / fr, un / fr, dr / fr, di / fr, rt / fr, ng / fr, tids, open, closed);
-        { char hr2[400]; D12HudReport(hr2, sizeof(hr2)); LOGI("%s", hr2); }
+        { char hr2[400]; D12HudReport(hr2, sizeof(hr2)); LOGI("%s", hr2); D12WrapReport(hr2, sizeof(hr2)); LOGI("%s", hr2); }
         { char sr[200]; D12ShadowReport(sr, sizeof(sr)); LOGI("%s", sr); }
         { void FastAerReport(); D12DepthReport(); FastAerReport(); }
         { char vr[240]; D12VrsReport(vr, sizeof(vr)); LOGI("%s", vr); } fovdlss::Report();

@@ -5,6 +5,8 @@
 #include <cstring>
 #include <cctype>
 
+namespace fovdlss { extern int g_camMv; }   // right-eye motion vectors (dx12_fovdlss.cpp)
+
 namespace so6vr {
 float g_fakePitchDeg = 0.0f, g_fakeMoveM = 0.0f;
 static vrkit::record::Settings RecordDefaults() { vrkit::record::Settings s; s.codec = "h264"; return s; }   // H.264: plays everywhere
@@ -238,6 +240,8 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
             g_flatCombo = v == "l3lt" ? 1 : v == "l3start" ? 2 : v == "r3back" ? 3 : v == "off" ? 0 : bv ? 1 : (iv >= 0 && iv <= 3 ? iv : 0);
         }
         else if (EqNoCase(key, "DumpDiv")) { extern int g_dumpDiv; g_dumpDiv = iv; }
+        else if (EqNoCase(key, "RightEyeGrassFix")) { extern int g_grassFix; g_grassFix = bv ? 1 : 0; }   // right eye reuses the left eye's grass bending map (dx12_probe.cpp)
+        else if (EqNoCase(key, "RightEyeMotionFix")) { fovdlss::g_camMv = iv < 0 ? 0 : (iv > 4 ? 4 : iv); }   // 0 off, 2 camera motion only, 4 camera + left eye object motion (default)
         else if (EqNoCase(key, "PerEyeHistory")) { extern int g_d12History; g_d12History = bv ? 2 : 1; }
         else if (EqNoCase(key, "D12History")) { extern int g_d12History; g_d12History = iv; }
         else if (EqNoCase(key, "DlssPreset")) { int n = 0; if (val.size() == 1 && isalpha((unsigned char)val[0])) n = toupper((unsigned char)val[0]) - 'A' + 1; else if (iv > 0 && iv < 27) n = iv; g_config.dlssPreset = n; }
@@ -315,6 +319,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "D12Test")) { extern int g_d12Test; g_d12Test = iv; }
         else if (EqNoCase(key, "D12HudLayer")) { extern int g_d12Hud; g_d12Hud = iv; }
         else if (EqNoCase(key, "D12Wait")) { extern int g_d12Wait; g_d12Wait = iv; }
+        else if (EqNoCase(key, "FollowWrapperBuffers")) { extern int g_followWrap; g_followWrap = iv; }                  // off-screen wrapper (HAGS / Streamline): 1 auto, 0 off
         else if (EqNoCase(key, "TitleFlat")) { extern int g_titleFlat; g_titleFlat = iv; }
         else if (EqNoCase(key, "D12SkipShadows")) { extern int g_skipShadows; g_skipShadows = iv; }
         else if (EqNoCase(key, "D12Snapshot")) { extern int g_d12Snap; g_d12Snap = iv; }

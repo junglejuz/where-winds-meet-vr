@@ -28,5 +28,11 @@ void SetThreadMvEye(const float* toGame, const float* toEye);   // host: current
 void SetThreadEye(int eye);             // host: eye of the DLSS evaluate about to run on this thread (-1 unknown)
 void Report();                          // 10 s stats into the host log
 bool LastRenderSize(unsigned& w, unsigned& h);   // render (input) size of the last DLSS-SR evaluate
+// Right-eye motion vectors (dx12_fovdlss.cpp): mode (0 off, 1 measure, 2 camera only, 4 camera + left eye's object motion)
+extern int g_camMv;
+// At Present, before the shadow lists run: M = right clip -> right previous clip, M2 = right clip -> left clip,
+// M3 = left clip -> left previous clip (row-major 4x4, null = not known this frame).
+void SetThreadTwoPass(bool on);   // only two-pass frames get the right-eye motion fix (not the alternate-eye modes)
+void CamMvFrame(const double* M, const double* M2 = nullptr, const double* M3 = nullptr);
 
 }

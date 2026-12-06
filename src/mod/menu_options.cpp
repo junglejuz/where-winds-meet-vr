@@ -22,8 +22,9 @@ namespace vrkit { namespace record { void RegisterMenuPage(const char* page, con
 #define SO6VR_MENU_TITLE "Where Winds Meet VR"
 
 #include "mod_paths.h"
+namespace fovdlss { extern int g_camMv; }
 namespace so6vr {
-extern int g_aerSeamless, g_dlssPerEye, g_aerDebug;   // fast_aer.cpp, dx12_probe.cpp
+extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix;   // fast_aer.cpp, dx12_probe.cpp
 int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
 extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
 
@@ -275,6 +276,10 @@ void Register() {
                 "1 = the seamless-edges pass (thin objects are not doubled, no outline where the rebuilt\narea meets the real picture). 0 = off, to compare.");
               vrkit::Options::Get().AddInt(page, "DlssPerEye", "AFR / Fast AER: DLSS history per eye", &g_dlssPerEye, 0, 1, 1,
                 "1 = each eye has its own DLSS instance and its motion vectors point into that eye's own\nlast frame. 0 = one shared instance with the game's vectors, to compare.");
+              vrkit::Options::Get().AddInt(page, "RightEyeMotionFix", "Native: right-eye DLSS motion fix", &fovdlss::g_camMv, 0, 4, 2,
+                "Native stereo with DLSS: 4 = the right eye gets its own motion vectors (camera motion +\nthe left eye's object motion), 2 = camera motion only, 0 = the game's vectors as before.");
+              vrkit::Options::Get().AddInt(page, "RightEyeGrassFix", "Native: right eye reuses grass map", &g_grassFix, 0, 1, 1,
+                "1 = the right eye reuses the left eye's grass bending map (grass round the character is\nnot bent twice). 0 = off, as before.");
               vrkit::Options::Get().AddInt(page, "FastAerDebug", "Fast AER: show rebuilt areas", &g_aerDebug, 0, 2, 1,
                 "1 = tint what was filled in: blue = from the eye's own last frame, orange = background\nmirrored in, green / yellow = seam pixels, red = nothing found. 2 = distance map."); }
             vrkit::Options::Get().AddAction(page, "Write pictures (F11)", [] { g_dumpKey = true; LOGI("menu: dump requested"); },
