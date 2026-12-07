@@ -53,3 +53,11 @@ A build with Visual Studio on Windows should also work (C++20, `/MT`, link the l
 
 GNU General Public License v3 - see [LICENSE](LICENSE). Third-party parts keep their own licences: Dear ImGui (MIT),
 MinHook (BSD 2-clause), OpenXR SDK (Apache 2.0), RenderDoc API header (MIT).
+
+## Builds and their source
+
+Every build that goes to a tester carries the source it was built from. `scripts/stage_testbuild.sh <build id>`
+refuses a dirty working tree, builds from the commit and stages the DLLs together with `src/wwmvr_src_<build id>_<commit>.zip`
+(git archive of that commit) and `src/wwmvr_history_<build id>_<commit>.bundle` (the whole history; restore with
+`git clone <bundle> wwmvr`). On the test PC a build lives in `builds\<build id>\` with its `src\` folder next to
+the DLL. A build without its `src\` folder is not finished.
