@@ -25,6 +25,7 @@
 #include <intrin.h>
 
 namespace so6vr {
+void CameraRestorePoint(int which);   // wwm_camera.cpp
 
 void StereoBackbufferSize(uint32_t& w, uint32_t& h);
 extern HWND g_gameWnd;
@@ -39,6 +40,7 @@ WNDPROC g_origProc = nullptr; HWND g_subWnd = nullptr; bool g_unicode = true;
 
 BOOL WINAPI hk_GetClientRect(HWND w, LPRECT r) {
     BOOL ok = o_GetClientRect(w, r);
+    if (w == g_subWnd) CameraRestorePoint(2);   // wwm_camera.cpp (MarkTest 7)
     int fw = g_fakeW.load(), fh = g_fakeH.load();
     if (ok && r && fw && w == g_subWnd) { r->left = 0; r->top = 0; r->right = fw; r->bottom = fh; }
     return ok;

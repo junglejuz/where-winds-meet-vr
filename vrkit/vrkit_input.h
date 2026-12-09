@@ -26,6 +26,7 @@ struct Settings {
 };
 
 void Configure(const Settings& s);
+void SetGameReadCallback(void (*fn)());   // called on the game's thread every time the game reads the pad (nullptr = none)
 bool InstallHooks();            // hook the game's XInput (call once after the game loaded its xinput DLL; safe to repeat)
 void SetBlocking(bool block);   // game sees a neutral pad while true (plus until the chord is released)
 // True while the game should see a neutral pad: menu open, chord held, or not yet released after closing.

@@ -19,7 +19,9 @@ DWORD g_fakePacket[4] = {};
 volatile bool g_untilRelease = false;   // after closing: keep blocking until the pad is released
 volatile bool g_ovOn = false; volatile float g_ovX = 0, g_ovY = 0; volatile ULONGLONG g_ovTick = 0; volatile LONG g_ovPkt = 0;
 volatile float g_userRX = 0, g_userRY = 0; volatile bool g_userROk = false;
+void (*g_onGameRead)() = nullptr;   // the game reads the pad (SetGameReadCallback)
 DWORD Filter(DWORD r, DWORD user, XINPUT_STATE* st) {
+    if (g_onGameRead) g_onGameRead();
     if (r == ERROR_SUCCESS && st && g_untilRelease && !g_block) {
         const XINPUT_GAMEPAD& p = st->Gamepad;
         if (!p.wButtons && p.bLeftTrigger < 30 && p.bRightTrigger < 30) g_untilRelease = false;
@@ -52,6 +54,7 @@ DWORD g_repeatAt[4] = {}; uint32_t g_repeatDir = 0;
 } // namespace
 
 void Configure(const Settings& s) { g_set = s; }
+void SetGameReadCallback(void (*fn)()) { g_onGameRead = fn; }
 
 bool InstallHooks() {
     bool any = false;
