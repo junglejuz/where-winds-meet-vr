@@ -24,7 +24,7 @@ namespace vrkit { namespace record { void RegisterMenuPage(const char* page, con
 #include "mod_paths.h"
 namespace fovdlss { extern int g_camMv; }
 namespace so6vr {
-extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix, g_frameCap;   // fast_aer.cpp, dx12_probe.cpp
+extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix, g_frameCap, g_worldMarks;   // fast_aer.cpp, dx12_probe.cpp
 int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
 bool D12WrapActive();   // dx12_bridge.cpp: the game draws off-screen behind a wrapper and the mod follows it
 extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
@@ -195,6 +195,10 @@ void Register() {
     o.AddBool("HUD", "AimHud", "Far HUD while aiming (LT + RT)", &c.aimHud,
         "While LT and RT are held together (bow aim) the HUD panel moves out to the\ndistance below and grows with it, so it looks the same size: the crosshair\nthen sits at the target's depth instead of doubling in front of it.");
     o.AddFloat("HUD", "AimHudDistance", "HUD distance while aiming (m)", &c.aimHudDistance, 1.0f, 50.0f, 0.5f, 1, "How far away the HUD panel is while aiming.");
+    {   static std::string wm; wm = g_worldMarks == 0 ? "On the HUD panel" : g_worldMarks == 1 ? "On the enemy, far" : "On the enemy";
+        o.AddChoice("HUD", "WorldMarks", "Enemy level marks / health bars", &wm, {"On the enemy", "On the enemy, far", "On the HUD panel"},
+            "On the enemy: drawn into the picture of each eye, over the enemy and at its distance.\nOn the enemy, far: the same, but at a far distance for both eyes.\nOn the HUD panel: as before 0.10.49 (they slide when you turn your head).",
+            [] { g_worldMarks = wm == "On the HUD panel" ? 0 : wm == "On the enemy, far" ? 1 : 2; LOGI("menu: enemy marks -> %s (WorldMarks %d)", wm.c_str(), g_worldMarks); }); }
     {   static std::string aimWith; aimWith = c.aimWith == 1 ? "Head" : "Right stick";
         o.AddChoice("HUD", "AimWith", "Aim with (while LT + RT held)", &aimWith, {"Right stick", "Head"},
             "Right stick: the game's own aiming.\nHead: while LT and RT are held the arrow goes where you look. The view stays\nwith your head, the mod steers the game's camera there with the right stick\nthe game reads, and your own right stick turns the view. The crosshair shows\nwhere the camera really points.",

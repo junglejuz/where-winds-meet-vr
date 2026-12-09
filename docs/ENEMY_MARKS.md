@@ -28,8 +28,28 @@ Game addresses seen (this game build): `PerspectiveCamera` projection wrapper `+
 `+0xa84ca3`, `+0xa84b78`, `+0xa84bf8`), per-frame caller around `+0x4fe5a7 .. +0x4fe698` (from `+0x4fd2ab`), event
 caller `+0x782ed0` (from `+0x4fa725`).
 
-**Still open: the marks sit on the HUD panel.** The game places them for the head-tracked view, but the panel does not
-turn with the head: turn the head left and they slide right. They belong into the eye pictures (left eye as the game
-draws them, right eye shifted by the enemy's distance). The game's UI lists do not separate them from the HUD (the
-frame's first list sometimes holds the whole UI), so the draws have to be told apart: 0.10.48's dump trace logs, for
-every UI draw, pipeline state, root signature, scissor, stencil, descriptor tables and where its vertices are.
+## The marks on the enemy, not on the HUD panel (0.10.49)
+
+The game places the marks for the head-tracked view, but the HUD panel does not turn with the head: turn the head left
+and they slid right ("anti-attached to the headset").
+
+**Telling them apart** (dump trace of 0.10.48, two frames, with and without enemies in view; the trace logs pipeline
+state, scissor, stencil, tables and the vertices of every UI draw). The game's UI lists do not separate them (the
+frame's first list often holds the whole UI), but the vertices do: UI vertices are 32 bytes - x, y in pixels from the
+bottom left, then a float that is 0 for every HUD element (compass, quest marker with its "294 m", chat, menus) and
+-1985.0, -1984.0, -1982.4, -1906.4, -1847.4 for the marks: the enemy's distance minus the far distance (2000). Marks
+of enemies out of view are drawn too, far outside the picture. The marks are the first draws after the finished scene.
+
+**What the mod does** (`dx12_bridge.cpp`, "world marks"; config `WorldMarks`, panel HUD page):
+- In the frame's first list, a draw after the scene whose first vertex has that value stays in the back buffer; the eye
+  copies and the redirect to the HUD picture start with the first draw that has not.
+- Native: in the right-eye list each mark is drawn through a viewport moved left by `eye distance / distance /
+  (tan left + tan right) x width` (`WorldMarks = 2`, default); `1` = no shift (far away), `0` = on the HUD panel.
+- A first list with marks but without a HUD draw: the eye copies are taken when it gives the back buffer away or ends.
+- Alternate eye / Stereo Rebuild: the game's camera is the drawn eye, so the marks are in its picture where they belong
+  (in Stereo Rebuild the rebuilt eye moves them with the scene behind them).
+- Vertex and index buffers are noted on every list (`D12HudNoteVb / Ib`); the vertex is read from the game's mapped
+  buffer (`D12ViewCpuAt`).
+
+Not known: whether "distance = value + 2000" is exact (the log's `world marks:` line shows the last distance and shift).
+The quest and chest markers have the value 0 and stay on the HUD panel.

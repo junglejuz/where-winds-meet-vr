@@ -25,6 +25,7 @@
 #include "xr_runtime.h"
 
 namespace so6vr {
+std::atomic<float> g_d12EyeOffX{0.0f}, g_d12TanSum{0.0f};   // the right-eye pass's eye-to-eye distance (game units) and left + right tangent of the view
 bool HeadKnownPosition(const float cam[3], float* expX, float* expY);
 bool HeadGamePosition(const float cam[3], float gpos[3]);   // wwm_head.cpp
 extern int g_d12Test;
@@ -742,6 +743,7 @@ bool StereoD12Begin(const uint8_t* block, size_t bytes, unsigned W, unsigned H, 
     if (g_d12Test == 6) { ox *= 20.0f; oy *= 20.0f; }
     EyeXf xf = MakeXf(g, e, ox, oy);
     if (!Finite(xf)) { s_d12BadXf++; return false; }
+    g_d12EyeOffX.store(ox, std::memory_order_relaxed); g_d12TanSum.store(fabsf(g[0]) + fabsf(g[1]), std::memory_order_relaxed);   // (world marks: dx12_bridge.cpp)
     { static DWORD said = 0; DWORD now = GetTickCount(); if (now - said >= 5000) { said = now; LOGI("d12 stereo: eye offset %.4f %.4f (units %.2f), left tans %.3f %.3f %.3f %.3f right %.3f %.3f %.3f %.3f | view row0 %.4f %.4f %.4f %.4f cam %.2f %.2f %.2f", ox, oy, g_stereoUnits, g[0], g[1], g[2], g[3], e[0], e[1], e[2], e[3], v.vp0[0], v.vp0[1], v.vp0[2], v.vp0[3], v.cam[0], v.cam[1], v.cam[2]); } }
     {   const float* fw = v.vp3; float rt[3], up[3];
         float kr = v.vp0[0] * fw[0] + v.vp0[1] * fw[1] + v.vp0[2] * fw[2], ku = v.vp1[0] * fw[0] + v.vp1[1] * fw[1] + v.vp1[2] * fw[2];

@@ -286,8 +286,10 @@ HK(39, SetComputeRootShaderResourceView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL
 HK(40, SetGraphicsRootShaderResourceView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL_ADDRESS a), (c, i, a), SetGraphicsRootShaderResourceView(i, a))
 HK(41, SetComputeRootUnorderedAccessView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL_ADDRESS a), (c, i, a), SetComputeRootUnorderedAccessView(i, a))
 HK(42, SetGraphicsRootUnorderedAccessView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL_ADDRESS a), (c, i, a), SetGraphicsRootUnorderedAccessView(i, a))
-HK(43, IASetIndexBuffer, void, (CL* c, const D3D12_INDEX_BUFFER_VIEW* v), (c, v), IASetIndexBuffer((D12HudNoteIb(c, v), v)))
-HK(44, IASetVertexBuffers, void, (CL* c, UINT s, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v), (c, s, n, v), IASetVertexBuffers((D12HudNoteVb(c, s, n, v), s), n, v))
+typedef void(STDMETHODCALLTYPE* PFN_IASetIndexBuffer)(CL*, const D3D12_INDEX_BUFFER_VIEW*); PFN_IASetIndexBuffer o_IASetIndexBuffer = nullptr;
+void STDMETHODCALLTYPE hk_IASetIndexBuffer(CL* c, const D3D12_INDEX_BUFFER_VIEW* v) { o_IASetIndexBuffer(c, v); if (!t_d12Mirror) { D12HudNoteIb(c, v); D12_MIRROR(c, IASetIndexBuffer(v)); } }   // (noted on every list: world marks, dx12_bridge.cpp)
+typedef void(STDMETHODCALLTYPE* PFN_IASetVertexBuffers)(CL*, UINT, UINT, const D3D12_VERTEX_BUFFER_VIEW*); PFN_IASetVertexBuffers o_IASetVertexBuffers = nullptr;
+void STDMETHODCALLTYPE hk_IASetVertexBuffers(CL* c, UINT s, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) { o_IASetVertexBuffers(c, s, n, v); if (!t_d12Mirror) { D12HudNoteVb(c, s, n, v); D12_MIRROR(c, IASetVertexBuffers(s, n, v)); } }
 HK(45, SOSetTargets, void, (CL* c, UINT s, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v), (c, s, n, v), SOSetTargets(s, n, v))
 typedef void(STDMETHODCALLTYPE* PFN_ClearDepthStencilView)(CL* c, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 s, UINT n, const D3D12_RECT* r); PFN_ClearDepthStencilView o_ClearDepthStencilView = nullptr;
 void STDMETHODCALLTYPE hk_ClearDepthStencilView(CL* c, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 s, UINT n, const D3D12_RECT* r) {

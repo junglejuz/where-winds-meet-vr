@@ -280,6 +280,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "DebugFakeHeadPitchDeg")) g_fakePitchDeg = fv;
         else if (EqNoCase(key, "DebugFakeHeadMoveM")) g_fakeMoveM = fv;
         else if (EqNoCase(key, "MatchWindowAspect")) { extern int g_matchAspect; g_matchAspect = iv; }
+        else if (EqNoCase(key, "WorldMarks")) { extern int g_worldMarks; g_worldMarks = EqNoCase(val, "On the HUD panel") ? 0 : EqNoCase(val, "On the enemy, far") ? 1 : EqNoCase(val, "On the enemy") ? 2 : (iv >= 0 && iv <= 2 && val[0] >= '0' && val[0] <= '9') ? iv : 2; }   // dx12_bridge.cpp: enemy marks 0 = on the HUD panel, 1 = in the eye pictures, 2 = and with their distance
         else if (EqNoCase(key, "CameraKeepSize")) { extern int g_camKeepSize; g_camKeepSize = iv; }   // wwm_camera.cpp (1 = the culling camera keeps its own picture size; 0 = as before 0.10.48: enemy marks vanish)
         else if (EqNoCase(key, "CullFovMargin")) { extern float g_cullMargin; g_cullMargin = fv; }
         else if (EqNoCase(key, "FixCameraPosition")) { extern int g_fixCamPos; g_fixCamPos = iv; }
