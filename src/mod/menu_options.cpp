@@ -24,7 +24,7 @@ namespace vrkit { namespace record { void RegisterMenuPage(const char* page, con
 #include "mod_paths.h"
 namespace fovdlss { extern int g_camMv; }
 namespace so6vr {
-extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix, g_frameCap, g_hudDepth;   // fast_aer.cpp, dx12_probe.cpp
+extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix, g_frameCap, g_hudDepth, g_markTest;   // fast_aer.cpp, dx12_probe.cpp
 int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
 bool D12WrapActive();   // dx12_bridge.cpp: the game draws off-screen behind a wrapper and the mod follows it
 extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
@@ -275,6 +275,8 @@ void Register() {
                 "Seconds between performance lines in wwmvr.log (0 = off).");
             { vrkit::Options::Get().AddInt(page, "FastAerSeamless", "Stereo Rebuild: seamless infill edges", &g_aerSeamless, 0, 1, 1,
                 "1 = the seamless-edges pass (thin objects are not doubled, no outline where the rebuilt\narea meets the real picture). 0 = off, to compare.");
+              vrkit::Options::Get().AddInt(page, "MarkTest", "Test: enemy marks (0 = normal)", &g_markTest, 0, 5, 1,
+                "Test for missing enemy level marks / health bars: each value leaves out one camera change.\n1 culling frustum  2 position field  3 game's own FOV (distorted)  4 = 1+2  5 second camera too");
               vrkit::Options::Get().AddInt(page, "HudDepthStencil", "Test: HUD drawn with the game's depth", &g_hudDepth, 0, 1, 1,
                 "Test for missing enemy level marks / health bars. 1 = as always. 0 = the game's UI is drawn\ninto the HUD picture without the game's depth buffer: marks hidden by it would appear.");
               vrkit::Options::Get().AddInt(page, "FrameCap", "AFR / Stereo Rebuild: cap game to headset rate", &g_frameCap, 0, 1, 1,

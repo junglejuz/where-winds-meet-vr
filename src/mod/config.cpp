@@ -280,6 +280,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "DebugFakeHeadPitchDeg")) g_fakePitchDeg = fv;
         else if (EqNoCase(key, "DebugFakeHeadMoveM")) g_fakeMoveM = fv;
         else if (EqNoCase(key, "MatchWindowAspect")) { extern int g_matchAspect; g_matchAspect = iv; }
+        else if (EqNoCase(key, "MarkTest")) { extern int g_markTest; g_markTest = iv; }   // wwm_camera.cpp: test for the missing enemy marks
         else if (EqNoCase(key, "CullFovMargin")) { extern float g_cullMargin; g_cullMargin = fv; }
         else if (EqNoCase(key, "FixCameraPosition")) { extern int g_fixCamPos; g_fixCamPos = iv; }
         else if (EqNoCase(key, "MirrorProjectionCamera")) { extern int g_mirrorProjCam; g_mirrorProjCam = iv; }

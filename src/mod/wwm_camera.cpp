@@ -31,6 +31,13 @@ bool HeadTitleNow();
 
 std::atomic<float> g_gameVFovDeg{0.0f};   // the game's own vertical field of view for the main camera, degrees
 float GameVFovDeg() { return g_gameVFovDeg.load(std::memory_order_relaxed); }
+// Test switch for the missing enemy level marks / health bars (0.10.44). The game draws them on the flat screen and in the
+// first frames after entering the world, but not while the mod changes the camera (monitor dumps of 0.10.43: they are
+// missing in the game's own picture, while chest and quest markers are there). Each value leaves one of the changes out:
+//   1 = the culling camera keeps the game's own frustum      2 = the camera's position field is not written
+//   3 = the game keeps its own field of view (picture distorted)   4 = 1 and 2 together
+//   5 = the projection camera object gets the head view too
+int g_markTest = 0;
 int g_mirrorProjCam = 0;    // config MirrorProjectionCamera: also give the projection camera object the head view (test)
 int g_camPosField = 1;      // config CameraPositionField: write the head-tracked position into the camera object
 float g_cullMargin = 1.0f;   // must stay 1: the engine builds the foliage batches' CURRENT screen matrix from this camera's projection (test 129)   // config CullFovMargin (0 = off)
@@ -96,6 +103,7 @@ void __fastcall hk_SetTransform(void* cam, const float* m) {
                  (unsigned long long)((uintptr_t)_ReturnAddress() - g_base), px, py, pz, m[9], m[10], m[11], (unsigned long long)GetTickCount64());
         }
     }
+    { static int was = -1; if (g_markTest != was) { was = g_markTest; LOGI("camera: MarkTest %d", was); } }
     if (c == g_mainT && HeadTrackedMode()) {
         float out[12];
         // diagnostic (StereoPosDiag): which fields of the two camera objects still hold the game's position from the
@@ -135,7 +143,7 @@ void __fastcall hk_SetTransform(void* cam, const float* m) {
             // position constant AND every per-object World*ViewProj from that field, not from the view matrix.
             // Left alone, most of the scene (terrain, buildings, the player) ignored head translation and the eye
             // offset of the game's own pass: "the ground moves with the headset" (ground-truth test 095).
-            if (g_camPosField) {
+            if (g_camPosField && g_markTest != 2 && g_markTest != 4) {
                 float gp[3], hp[3];
                 if (HeadPeekPositions(m, gp, hp)) memcpy((uint8_t*)cam + 0x70, hp, 12);
             }
@@ -149,7 +157,7 @@ void __fastcall hk_SetTransform(void* cam, const float* m) {
                     LOGI("camera: projection camera view vs transform camera: max diff to GAME matrix %.4f, to HEAD matrix %.4f; its position field (%.3f %.3f %.3f); view row0 (%.3f %.3f %.3f) t (%.2f %.2f %.2f)",
                          dg, dh, pp[0], pp[1], pp[2], pv[0], pv[1], pv[2], pv[9], pv[10], pv[11]);
                 }
-                if (g_mirrorProjCam) {
+                if (g_mirrorProjCam || g_markTest == 5) {
                     o_SetTransform((void*)g_mainP, out);
                     float gp[3], hp[3];
                     if (g_camPosField && HeadPeekPositions(m, gp, hp)) memcpy((uint8_t*)g_mainP + 0x70, hp, 12);
@@ -158,7 +166,7 @@ void __fastcall hk_SetTransform(void* cam, const float* m) {
             // This camera keeps the GAME's frustum (BuildProjection goes to another camera object every frame) and
             // the game culls with it: areas outside the flat game view were missing at fixed places in the headset
             // view (tests 075, first headset test). Give it the headset frustum, a little wider (CullFovMargin).
-            if (g_cullMargin > 0.0f && o_BuildProj) {
+            if (g_cullMargin > 0.0f && o_BuildProj && g_markTest != 1 && g_markTest != 4) {
                 float cur[4], nf[2]; int vp[2];
                 memcpy(cur, (const uint8_t*)cam + 0x3e0, 16); memcpy(nf, (const uint8_t*)cam + 0x3f0, 8); memcpy(vp, (const uint8_t*)cam + 0xe8, 8);
                 float l = cur[0], r = cur[1], d = cur[2], u = cur[3];
@@ -207,7 +215,7 @@ void __fastcall hk_BuildProj(void* cam, int w, int h, float l, float r, float d,
     }
     if (c == g_mainP && HeadTrackedMode()) {
         g_gameVFovDeg.store((d + u) * 57.29578f, std::memory_order_relaxed);   // what the game asked for (zoom while aiming?), before the headset's frustum replaces it
-        HeadApplyProjection(l, r, d, u);
+        if (g_markTest != 3) HeadApplyProjection(l, r, d, u);
         if (!HeadTitleNow()) { const float ang[4] = { l, r, d, u }; RenderResOnProjection(w, h, ang); }   // (title: keep the size, its frustum is the game's own)
         g_pProj.w = w; g_pProj.h = h; g_pProj.a[0] = l; g_pProj.a[1] = r; g_pProj.a[2] = d; g_pProj.a[3] = u; g_pProj.n = n; g_pProj.f = f; g_pProj.ok = true;
     }
