@@ -17,7 +17,7 @@
 #include "mod_paths.h"
 #include "wwm_dump.h"
 
-#define WWMVR_VERSION "0.10.45-dx12"
+#define WWMVR_VERSION "0.10.46-dx12"
 namespace so6vr { const char* g_modVersion = WWMVR_VERSION; }
 
 extern "C" void* g_fwd[];

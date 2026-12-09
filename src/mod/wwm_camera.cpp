@@ -42,6 +42,10 @@ float GameVFovDeg() { return g_gameVFovDeg.load(std::memory_order_relaxed); }
 //       BuildProjection (8). Theory after the 0.10.44 test (1 and 3 bring the marks back, and they only go away after a
 //       zoom): the game steps its zoom from the frustum it READS from this camera. It reads the headset's, never
 //       arrives at its own target, stays "zooming" for ever - and hides the marks while zooming.
+//   9 / 10 (0.10.46) = the game's own frustum is given back at the ENTRY of the game function that sets the main camera's
+//       projection (9) or of that function's caller (10). 0.10.45 log: the game calls BuildProjection for the main camera
+//       0.02 ms before SetTransform, on the same thread, in every frame of a zoom - so whatever it reads, it reads at the
+//       start of that routine, and culling comes after it. The functions are found at run time from the return addresses.
 int g_markTest = 0;
 void CameraRestorePoint(int which);   // 1 gamepad read, 2 window-size question, 3 BuildProjection of the projection camera
 int g_mirrorProjCam = 0;    // config MirrorProjectionCamera: also give the projection camera object the head view (test)
@@ -59,7 +63,7 @@ PFN_BuildProj o_BuildProj = nullptr;
 // the game's own frustum of the culling camera (what it held when the mod last found it changed) and the restore points
 struct OwnFrustum { bool have = false; int vp[2] = {}; float a[4] = {}; float nf[2] = {}; } g_own;
 void* g_ownCam = nullptr; bool g_ownPending = false; DWORD g_stThread = 0; float g_lastH[4] = {};
-uint64_t s_gameWrites = 0, s_restores[4] = {}, s_ptOn[4] = {}, s_ptOff[4] = {};
+uint64_t s_gameWrites = 0, s_restores[6] = {}, s_ptOn[6] = {}, s_ptOff[6] = {};
 std::atomic<int> g_seqLeft{0};
 void Seq(const char* what) { if (g_seqLeft.load(std::memory_order_relaxed) > 0 && g_seqLeft.fetch_sub(1) > 0) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f);
     LOGI("camera order: %s (thread %lu, %.2f ms)", what, GetCurrentThreadId(), double(t.QuadPart % (f.QuadPart * 100)) * 1000.0 / double(f.QuadPart)); } }
@@ -82,6 +86,53 @@ uint64_t g_cntT = 0, g_cntP = 0;
 std::unordered_map<uintptr_t, uint64_t> g_nT, g_nP;
 std::mutex g_selM;
 int g_renderW = 0, g_renderH = 0;
+
+// ---- entry hooks of the game's camera routines (found at run time) -------------------------------------------------
+// A stub that keeps every argument register and the flags, calls a plain function of the mod, and goes on into the
+// game's function. (The functions' signatures are not known; nothing of theirs is touched.)
+uintptr_t FunctionStart(void* inside) {
+    DWORD64 base = 0; PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)inside, &base, nullptr);
+    for (int k = 0; rf && k < 8; ++k) {   // a chained entry (a split-off part of a function) -> its parent
+        const uint8_t* ui = (const uint8_t*)(base + rf->UnwindData);
+        if (!((ui[0] >> 3) & 0x4)) break;
+        const size_t codes = (size_t(ui[2]) + 1) & ~size_t(1);
+        rf = (PRUNTIME_FUNCTION)(ui + 4 + codes * 2);
+    }
+    return rf ? (uintptr_t)(base + rf->BeginAddress) : 0;
+}
+void __cdecl EntryHit1() { CameraRestorePoint(4); }
+void __cdecl EntryHit2() { CameraRestorePoint(5); }
+bool StubHook(uintptr_t target, void (__cdecl *cb)(), const char* name) {
+    static const uint8_t pre[] = { 0x9C, 0x51, 0x52, 0x41,0x50, 0x41,0x51, 0x50, 0x41,0x52, 0x41,0x53, 0x48,0x81,0xEC,0x88,0,0,0,
+        0xF3,0x0F,0x7F,0x44,0x24,0x20, 0xF3,0x0F,0x7F,0x4C,0x24,0x30, 0xF3,0x0F,0x7F,0x54,0x24,0x40, 0xF3,0x0F,0x7F,0x5C,0x24,0x50, 0xF3,0x0F,0x7F,0x64,0x24,0x60, 0xF3,0x0F,0x7F,0x6C,0x24,0x70,
+        0x48,0xB8 };                                   // pushfq; push rcx rdx r8 r9 rax r10 r11; sub rsp,88h; save xmm0-5; mov rax, cb
+    static const uint8_t post[] = { 0xFF,0xD0,       // call rax
+        0xF3,0x0F,0x6F,0x44,0x24,0x20, 0xF3,0x0F,0x6F,0x4C,0x24,0x30, 0xF3,0x0F,0x6F,0x54,0x24,0x40, 0xF3,0x0F,0x6F,0x5C,0x24,0x50, 0xF3,0x0F,0x6F,0x64,0x24,0x60, 0xF3,0x0F,0x6F,0x6C,0x24,0x70,
+        0x48,0x81,0xC4,0x88,0,0,0, 0x41,0x5B, 0x41,0x5A, 0x58, 0x41,0x59, 0x41,0x58, 0x5A, 0x59, 0x9D,
+        0xFF,0x25,0,0,0,0 };                           // restore; jmp [rip+0] -> the game's function (MinHook's copy of its start)
+    uint8_t* st = (uint8_t*)VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!st) return false;
+    size_t o = 0; memcpy(st + o, pre, sizeof(pre)); o += sizeof(pre);
+    uintptr_t cbp = (uintptr_t)cb; memcpy(st + o, &cbp, 8); o += 8;
+    memcpy(st + o, post, sizeof(post)); o += sizeof(post);
+    const size_t slot = o; uintptr_t zero = 0; memcpy(st + o, &zero, 8); o += 8;
+    void* tramp = nullptr;
+    if (MH_CreateHook((void*)target, st, &tramp) != MH_OK || !tramp) { LOGW("camera: entry hook %s at wwm.exe+%llx could not be made", name, (unsigned long long)(target - g_base)); return false; }
+    memcpy(st + slot, &tramp, 8); FlushInstructionCache(GetCurrentProcess(), st, 256);
+    if (MH_EnableHook((void*)target) != MH_OK) { LOGW("camera: entry hook %s at wwm.exe+%llx could not be switched on", name, (unsigned long long)(target - g_base)); return false; }
+    LOGI("camera: entry hook %s at wwm.exe+%llx", name, (unsigned long long)(target - g_base));
+    return true;
+}
+void* g_ret1 = nullptr; void* g_ret2 = nullptr;   // return addresses of the game's first BuildProjection call for the main camera
+void EntryHooksInstall(void* ret1, void* ret2) {
+    static bool done = false; if (done || g_markTest < 9 || !ret1) return;   // only when the test asks for it (the hooks stay for the session)
+    done = true;
+    uintptr_t lo = g_base, hi = g_base + 0x10000000ull;
+    const uintptr_t f1 = FunctionStart(ret1), f2 = FunctionStart(ret2);
+    LOGI("camera: the main camera's projection is set by the function at wwm.exe+%llx, called from the function at wwm.exe+%llx", (unsigned long long)(f1 - g_base), (unsigned long long)(f2 - g_base));
+    if (f1 > lo && f1 < hi) StubHook(f1, EntryHit1, "1 (sets the projection)");
+    if (f2 > lo && f2 < hi && f2 != f1) StubHook(f2, EntryHit2, "2 (its caller)");
+}
 
 void __fastcall hk_SetTransform(void* cam, const float* m) {
     uintptr_t c = (uintptr_t)cam;
@@ -118,13 +169,14 @@ void __fastcall hk_SetTransform(void* cam, const float* m) {
     }
     { static int was = -1; if (g_markTest != was) { was = g_markTest; g_seqLeft = 60; LOGI("camera: MarkTest %d", was); } }
     if (c == g_mainT) { Seq("SetTransform of the main camera");
+        EntryHooksInstall(g_ret1, g_ret2);
         static DWORD rep = 0; const DWORD t = GetTickCount();
         if (t - rep >= 5000) { rep = t;
-            LOGI("camera: culling frustum - the game set its own %llu times (last %.2f %.2f %.2f %.2f deg), the mod set the headset's %llu times | given back to the game: %llu at gamepad reads, %llu at window-size questions, %llu at BuildProjection | those calls on the camera's thread / other threads: %llu/%llu, %llu/%llu, %llu/%llu | MarkTest %d",
+            LOGI("camera: culling frustum - the game asked for its own %llu times (last %.2f %.2f %.2f %.2f deg), the mod set the headset's %llu times | given back to the game: %llu after the projection camera, %llu at entry 1, %llu at entry 2 | entry calls on the camera's thread / other threads: %llu/%llu, %llu/%llu | MarkTest %d",
                  (unsigned long long)s_gameWrites, g_own.a[0] * 57.2958f, g_own.a[1] * 57.2958f, g_own.a[2] * 57.2958f, g_own.a[3] * 57.2958f, (unsigned long long)s_cullSets,
-                 (unsigned long long)s_restores[1], (unsigned long long)s_restores[2], (unsigned long long)s_restores[3],
-                 (unsigned long long)s_ptOn[1], (unsigned long long)s_ptOff[1], (unsigned long long)s_ptOn[2], (unsigned long long)s_ptOff[2], (unsigned long long)s_ptOn[3], (unsigned long long)s_ptOff[3], g_markTest);
-            s_gameWrites = 0; s_cullSets = 0; for (int i = 0; i < 4; ++i) s_restores[i] = s_ptOn[i] = s_ptOff[i] = 0; }
+                 (unsigned long long)s_restores[3], (unsigned long long)s_restores[4], (unsigned long long)s_restores[5],
+                 (unsigned long long)s_ptOn[4], (unsigned long long)s_ptOff[4], (unsigned long long)s_ptOn[5], (unsigned long long)s_ptOff[5], g_markTest);
+            s_gameWrites = 0; s_cullSets = 0; for (int i = 0; i < 6; ++i) s_restores[i] = s_ptOn[i] = s_ptOff[i] = 0; }
     }
     if (c == g_mainT && HeadTrackedMode()) {
         float out[12];
@@ -191,11 +243,8 @@ void __fastcall hk_SetTransform(void* cam, const float* m) {
             if (g_cullMargin > 0.0f && o_BuildProj && g_markTest != 1 && g_markTest != 4) {
                 float cur[4], nf[2]; int vp[2];
                 memcpy(cur, (const uint8_t*)cam + 0x3e0, 16); memcpy(nf, (const uint8_t*)cam + 0x3f0, 8); memcpy(vp, (const uint8_t*)cam + 0xe8, 8);
-                {   // has the game written its own frustum since the mod's last one?
-                    bool mine = g_own.have; for (int i = 0; i < 4; ++i) if (fabsf(cur[i] - g_lastH[i]) > 1e-6f) mine = false;
-                    if (!mine) { g_own.have = true; memcpy(g_own.a, cur, 16); memcpy(g_own.nf, nf, 8); memcpy(g_own.vp, vp, 8); s_gameWrites++;
-                        static int logs = 0; if (logs++ < 40) LOGI("camera: the game set the culling camera's frustum: %.2f %.2f %.2f %.2f deg, near %.3f far %.1f, %dx%d (MarkTest %d)",
-                            cur[0] * 57.2958f, cur[1] * 57.2958f, cur[2] * 57.2958f, cur[3] * 57.2958f, nf[0], nf[1], vp[0], vp[1], g_markTest); }
+                {   // the game's own frustum: what it last asked for itself (hk_BuildProj); before its first call, what the camera held
+                    if (!g_own.have) { g_own.have = true; memcpy(g_own.a, cur, 16); memcpy(g_own.nf, nf, 8); memcpy(g_own.vp, vp, 8); }
                     g_ownCam = cam; g_stThread = GetCurrentThreadId();
                 }
                 float l = cur[0], r = cur[1], d = cur[2], u = cur[3];
@@ -244,7 +293,18 @@ void __fastcall hk_BuildProj(void* cam, int w, int h, float l, float r, float d,
                                w, h, l * 57.2958f, r * 57.2958f, d * 57.2958f, u * 57.2958f, n, f);
     }
     if (c == g_mainP) { Seq("BuildProjection of the projection camera"); CameraRestorePoint(3); }
-    if (c == g_mainT) Seq("BuildProjection of the MAIN (culling) camera by the game");
+    if (c == g_mainT && c != g_mainP) {   // the game sets the main (culling) camera's projection itself: every frame of a zoom, and on a resize
+        Seq("BuildProjection of the MAIN (culling) camera by the game");
+        float before[4] = {}; memcpy(before, (const uint8_t*)cam + 0x3e0, 16);
+        g_own.have = true; g_own.vp[0] = w; g_own.vp[1] = h; g_own.a[0] = l; g_own.a[1] = r; g_own.a[2] = d; g_own.a[3] = u; g_own.nf[0] = n; g_own.nf[1] = f; s_gameWrites++;
+        void* bt[4] = {}; const USHORT nb = CaptureStackBackTrace(1, 3, bt, nullptr);
+        static int logs = 0;
+        if (logs < 80) { logs++;
+            LOGI("camera fov: the game asks %.3f %.3f %.3f %.3f deg for the main camera (%dx%d, near %.3f); the camera held %.3f %.3f %.3f %.3f | callers wwm.exe+%llx < +%llx < +%llx | MarkTest %d",
+                 l * 57.2958f, r * 57.2958f, d * 57.2958f, u * 57.2958f, w, h, n, before[0] * 57.2958f, before[1] * 57.2958f, before[2] * 57.2958f, before[3] * 57.2958f,
+                 (unsigned long long)((uintptr_t)bt[0] - g_base), (unsigned long long)((uintptr_t)bt[1] - g_base), (unsigned long long)((uintptr_t)bt[2] - g_base), g_markTest); }
+        if (nb >= 2 && !g_ret1) { g_ret1 = bt[0]; g_ret2 = bt[1]; }
+    }
     if (c == g_mainP && HeadTrackedMode()) {
         g_gameVFovDeg.store((d + u) * 57.29578f, std::memory_order_relaxed);   // what the game asked for (zoom while aiming?), before the headset's frustum replaces it
         if (g_markTest != 3) HeadApplyProjection(l, r, d, u);
@@ -278,10 +338,10 @@ void CameraInstallLate() {
 uintptr_t MainCamera() { return g_mainT; }
 
 void CameraRestorePoint(int which) {
-    if (which < 1 || which > 3) return;
+    if (which < 1 || which > 5) return;
     const bool own = GetCurrentThreadId() == g_stThread;
     if (own) s_ptOn[which]++; else s_ptOff[which]++;
-    if (which != 3) Seq(which == 1 ? "gamepad read" : "window-size question");
+    if (which == 2) Seq("window-size question"); else if (which == 4) Seq("ENTRY of the function that sets the projection"); else if (which == 5) Seq("ENTRY of its caller");
     if (!own || g_markTest != 5 + which || !g_ownPending || !g_own.have || !g_ownCam || !o_BuildProj || !HeadTrackedMode()) return;
     o_BuildProj(g_ownCam, g_own.vp[0], g_own.vp[1], g_own.a[0], g_own.a[1], g_own.a[2], g_own.a[3], g_own.nf[0], g_own.nf[1]);
     g_ownPending = false; s_restores[which]++;
