@@ -276,8 +276,8 @@ void Register() {
                 "Seconds between performance lines in wwmvr.log (0 = off).");
             { vrkit::Options::Get().AddInt(page, "FastAerSeamless", "Stereo Rebuild: seamless infill edges", &g_aerSeamless, 0, 1, 1,
                 "1 = the seamless-edges pass (thin objects are not doubled, no outline where the rebuilt\narea meets the real picture). 0 = off, to compare.");
-              vrkit::Options::Get().AddInt(page, "MarkTest", "Test: enemy marks (0 = normal)", &g_markTest, 0, 10, 1,
-                "Test for missing enemy level marks / health bars: each value leaves out one camera change.\n1 = culling frustum off (marks back, scenery / shadows missing at the edges).\nNEW candidates for a fix: 9 and 10 (the game gets its own frustum back at the start of its camera routine)");
+              vrkit::Options::Get().AddInt(page, "MarkTest", "Test: enemy marks (0 = normal)", &g_markTest, 0, 15, 1,
+                "Test for missing enemy level marks / health bars: each value leaves out one camera change.\n1 = culling frustum off (marks back, white at the edges).\nNEW candidates for the fix: 14 and 15. (2-13 are older tests.)");
               vrkit::Options::Get().AddInt(page, "HudDepthStencil", "Test: HUD drawn with the game's depth", &g_hudDepth, 0, 1, 1,
                 "Test for missing enemy level marks / health bars. 1 = as always. 0 = the game's UI is drawn\ninto the HUD picture without the game's depth buffer: marks hidden by it would appear.");
               vrkit::Options::Get().AddInt(page, "FrameCap", "AFR / Stereo Rebuild: cap game to headset rate", &g_frameCap, 0, 1, 1,

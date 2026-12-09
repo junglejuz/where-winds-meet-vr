@@ -46,6 +46,11 @@ float GameVFovDeg() { return g_gameVFovDeg.load(std::memory_order_relaxed); }
 //       projection (9) or of that function's caller (10). 0.10.45 log: the game calls BuildProjection for the main camera
 //       0.02 ms before SetTransform, on the same thread, in every frame of a zoom - so whatever it reads, it reads at the
 //       start of that routine, and culling comes after it. The functions are found at run time from the return addresses.
+//   14 / 15 (0.10.47) = the headset's frustum as always, but the main camera keeps its OWN picture size (14), and its own
+//       near / far too (15). 0.10.46 log: the game reads this camera back - its per-frame call asks for the camera's own
+//       vertical angle with the window's shape (4946x4110), and its zoom call passed the 2473x2055 the MOD had put there
+//       (the projection camera's DLSS input size). And 8 / 9 worked without the white edges after a visit to 0: in that
+//       state the camera held the headset's angles with the window's size. So the size is the suspect.
 int g_markTest = 0;
 void CameraRestorePoint(int which);   // 1 gamepad read, 2 window-size question, 3 BuildProjection of the projection camera
 int g_mirrorProjCam = 0;    // config MirrorProjectionCamera: also give the projection camera object the head view (test)
@@ -255,7 +260,17 @@ void __fastcall hk_SetTransform(void* cam, const float* m) {
                     // test (user's video, tests 099-103: slabs change with CullFovMargin 1.0 / 1.1 / 1.6).
                     // So at margin 1 this camera gets exactly what the projection camera got, near/far included.
                     float want[4] = { atanf(tanf(l) * g_cullMargin), atanf(tanf(r) * g_cullMargin), atanf(tanf(d) * g_cullMargin), atanf(tanf(u) * g_cullMargin) };
-                    if (fabsf(g_cullMargin - 1.0f) < 0.005f && g_pProj.ok) { memcpy(want, g_pProj.a, 16); nf[0] = g_pProj.n; nf[1] = g_pProj.f; vp[0] = g_pProj.w; vp[1] = g_pProj.h; }
+                    if (fabsf(g_cullMargin - 1.0f) < 0.005f && g_pProj.ok) { memcpy(want, g_pProj.a, 16);
+                        if (g_markTest != 15) { nf[0] = g_pProj.n; nf[1] = g_pProj.f; }
+                        if (g_markTest != 14 && g_markTest != 15) { vp[0] = g_pProj.w; vp[1] = g_pProj.h; } }
+                    {   // what the camera holds when the mod looks at it: logged when it changes
+                        static int lw = 0, lh = 0, lm = -1, n = 0; static float la[4] = {}, ln[2] = {};
+                        int cvp[2]; float cnf[2]; memcpy(cvp, (const uint8_t*)cam + 0xe8, 8); memcpy(cnf, (const uint8_t*)cam + 0x3f0, 8);
+                        bool ch = cvp[0] != lw || cvp[1] != lh || lm != g_markTest || fabsf(cnf[0] - ln[0]) > 1e-4f || fabsf(cnf[1] - ln[1]) > 0.5f; for (int i = 0; i < 4; ++i) if (fabsf(cur[i] - la[i]) > 2e-4f) ch = true;
+                        if (ch && n < 400) { n++; lw = cvp[0]; lh = cvp[1]; lm = g_markTest; memcpy(la, cur, 16); memcpy(ln, cnf, 8);
+                            LOGI("camera state: before the mod's write the main camera holds %.3f %.3f %.3f %.3f deg, %dx%d, near %.3f far %.1f | the mod wants %.3f %.3f %.3f %.3f, %dx%d, near %.3f far %.1f | MarkTest %d",
+                                 cur[0] * 57.2958f, cur[1] * 57.2958f, cur[2] * 57.2958f, cur[3] * 57.2958f, cvp[0], cvp[1], cnf[0], cnf[1],
+                                 want[0] * 57.2958f, want[1] * 57.2958f, want[2] * 57.2958f, want[3] * 57.2958f, vp[0], vp[1], nf[0], nf[1], g_markTest); } }
                     float curNf[2]; memcpy(curNf, (const uint8_t*)cam + 0x3f0, 8);
                     bool diff = fabsf(curNf[0] - nf[0]) > 1e-6f || fabsf(curNf[1] - nf[1]) > 1e-3f;
                     for (int i = 0; i < 4; ++i) if (fabsf(want[i] - cur[i]) > 1e-6f) diff = true;
@@ -298,11 +313,15 @@ void __fastcall hk_BuildProj(void* cam, int w, int h, float l, float r, float d,
         float before[4] = {}; memcpy(before, (const uint8_t*)cam + 0x3e0, 16);
         g_own.have = true; g_own.vp[0] = w; g_own.vp[1] = h; g_own.a[0] = l; g_own.a[1] = r; g_own.a[2] = d; g_own.a[3] = u; g_own.nf[0] = n; g_own.nf[1] = f; s_gameWrites++;
         void* bt[4] = {}; const USHORT nb = CaptureStackBackTrace(1, 3, bt, nullptr);
-        static int logs = 0;
-        if (logs < 80) { logs++;
-            LOGI("camera fov: the game asks %.3f %.3f %.3f %.3f deg for the main camera (%dx%d, near %.3f); the camera held %.3f %.3f %.3f %.3f | callers wwm.exe+%llx < +%llx < +%llx | MarkTest %d",
-                 l * 57.2958f, r * 57.2958f, d * 57.2958f, u * 57.2958f, w, h, n, before[0] * 57.2958f, before[1] * 57.2958f, before[2] * 57.2958f, before[3] * 57.2958f,
-                 (unsigned long long)((uintptr_t)bt[0] - g_base), (unsigned long long)((uintptr_t)bt[1] - g_base), (unsigned long long)((uintptr_t)bt[2] - g_base), g_markTest); }
+        static int logs = 0, lw = 0, lh = 0, lm = -1; static float la[4] = {}, ln[2] = {}; static void* ls = nullptr; static uint64_t same = 0;
+        bool ch = w != lw || h != lh || lm != g_markTest || ls != bt[0] || fabsf(n - ln[0]) > 1e-4f || fabsf(f - ln[1]) > 0.5f;
+        const float now4[4] = { l, r, d, u }; for (int i = 0; i < 4; ++i) if (fabsf(now4[i] - la[i]) > 2e-4f) ch = true;
+        if (!ch) same++;
+        else if (logs < 600) { logs++;
+            LOGI("camera fov: the game asks %.3f %.3f %.3f %.3f deg, %dx%d, near %.3f far %.1f for the main camera (after %llu equal calls); the camera held %.3f %.3f %.3f %.3f | callers wwm.exe+%llx < +%llx < +%llx | MarkTest %d",
+                 l * 57.2958f, r * 57.2958f, d * 57.2958f, u * 57.2958f, w, h, n, f, (unsigned long long)same, before[0] * 57.2958f, before[1] * 57.2958f, before[2] * 57.2958f, before[3] * 57.2958f,
+                 (unsigned long long)((uintptr_t)bt[0] - g_base), (unsigned long long)((uintptr_t)bt[1] - g_base), (unsigned long long)((uintptr_t)bt[2] - g_base), g_markTest);
+            same = 0; lw = w; lh = h; lm = g_markTest; ls = bt[0]; memcpy(la, now4, 16); ln[0] = n; ln[1] = f; }
         if (nb >= 2 && !g_ret1) { g_ret1 = bt[0]; g_ret2 = bt[1]; }
     }
     if (c == g_mainP && HeadTrackedMode()) {
