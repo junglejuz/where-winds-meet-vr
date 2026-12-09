@@ -48,7 +48,7 @@
 #include "vrkit_record.h"
 #include "vrkit_pose_replay.h"
 #include <string>
-namespace so6vr { void StallCheck(); std::atomic<long long> g_minPeriod{0}; double XrNativePeriodMs() { return double(g_minPeriod.load()) / 1e6; } }   // stall.cpp
+namespace so6vr { void D12HudTraceArm(); void StallCheck(); std::atomic<long long> g_minPeriod{0}; double XrNativePeriodMs() { return double(g_minPeriod.load()) / 1e6; } }   // stall.cpp
 namespace so6vr {
 std::atomic<uint64_t> s_d12Afr[2];
 extern int g_afr; static bool g_aerDumpNow = false;
@@ -1132,15 +1132,17 @@ const float* RenderedView() { return nullptr; }   // WWM: frames are matched thr
 
 // F11 / "Write pictures" / the debug capture in DX12 mode: both eye pictures and the UI picture as numbered files
 // (half size) in the mod folder or the capture folder. (Until 0.10.18 only the D3D11 path answered the key.)
-static void D12KeyDump(ID3D11Texture2D* l, ID3D11Texture2D* r, ID3D11Texture2D* hud) {
+static void D12KeyDump(ID3D11Texture2D* l, ID3D11Texture2D* r, ID3D11Texture2D* hud, ID3D11Texture2D* monitor = nullptr) {
     if (!g_dumpKey.exchange(false)) return;
+    D12HudTraceArm();   // the next frame's UI draws go into the log (dx12_bridge.cpp)
     static int n = 0; ++n; wchar_t b[64];
     std::wstring dir = g_dumpDir.empty() ? ModDir() + L"\\" : g_dumpDir;
     auto name = [&](const wchar_t* what) { swprintf(b, 64, L"dump%02d_%ls.bmp", n, what); return dir + b; };
     if (l) DumpEyeBmp(g_gameContext, l, name(L"eye_left").c_str(), false);
     if (r) DumpEyeBmp(g_gameContext, r, name(L"eye_right").c_str(), false);
     if (hud) { DumpEyeBmp(g_gameContext, hud, name(L"hud_color").c_str(), false); DumpEyeBmp(g_gameContext, hud, name(L"hud_alpha").c_str(), true); }
-    LOGI("F11: dump %d written (dump%02d_eye_left/right.bmp%s, half size) in %ls", n, n, hud ? ", dump_hud_color/alpha.bmp" : "", dir.c_str());
+    if (monitor && monitor != l) DumpEyeBmp(g_gameContext, monitor, name(L"monitor").c_str(), false);   // the back buffer as the game finished it (with its UI)
+    LOGI("F11: dump %d written (%s%s%s, half size; mode %d, the next frame's UI draws follow as 'ui trace' lines) in %ls", n, l ? "eye_left/right" : "no eye pictures", hud ? ", hud_color/alpha" : "", (monitor && monitor != l) ? ", monitor" : "", (int)g_config.activeMode, dir.c_str());
 }
 
 const float* ViewForThisFrame() {
@@ -1287,11 +1289,12 @@ void XrOnPresent(IDXGISwapChain* sc) {
                     LOGI("d12 stereo: dump.now -> eye_left.bmp / eye_right.bmp%s", hudTex ? " / eye_hud.bmp" : " (no UI layer in this frame)");
                 }
             }
-            D12KeyDump(eyeL, eyeR, hudTex);
+            D12KeyDump(eyeL, eyeR, hudTex, d12Frame);
             { LARGE_INTEGER tP; QueryPerformanceCounter(&tP); XrPublishStereo(eyeL, eyeR, hf, hudTex); s_tPub += Ms(tP); } g_stereoPublished = false; return;
         }
     }
     if (D12Active()) D12HudDiscard();
+    if (d12Frame && g_config.activeMode == Config::Flat) D12KeyDump(nullptr, nullptr, nullptr, d12Frame);   // flat screen: the dump writes the game's picture (dumpNN_monitor.bmp) and the UI draw trace
     if (g_stereoPublished.exchange(false)) return; // native stereo already handed over this frame's eyes
     // Native stereo: a frame without stereo eyes right after stereo ones (a skipped stereo frame, a loading or
     // transition frame) is not shown; the headset keeps the last stereo frame. Only when stereo has stopped

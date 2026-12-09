@@ -295,6 +295,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "SymmetricFov")) { extern int g_symmetricFov; g_symmetricFov = iv; }
         else if (EqNoCase(key, "FastAerDebug")) { extern int g_aerDebug; g_aerDebug = iv; }
         else if (EqNoCase(key, "FastAerSeamless")) { extern int g_aerSeamless; g_aerSeamless = iv; }
+        else if (EqNoCase(key, "HudDepthStencil")) { extern int g_hudDepth; g_hudDepth = iv; }   // test: 0 = the redirected UI is bound without the game's depth-stencil
         else if (EqNoCase(key, "FrameCap")) { extern int g_frameCap; g_frameCap = iv; }   // alternate-eye modes: 1 = headset refresh rate, 0 = off, N = N fps
         else if (EqNoCase(key, "DlssPerEye")) { extern int g_dlssPerEye; g_dlssPerEye = iv; }
         else if (EqNoCase(key, "FastAerHistory")) { extern int g_aerHistory; g_aerHistory = iv; }

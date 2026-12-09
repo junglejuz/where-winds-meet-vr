@@ -13,6 +13,7 @@
 
 namespace so6vr {
 int g_frameCap = 1;
+int g_hudDepth = 1;   // HudDepthStencil (dx12_bridge.cpp, UI redirect): test switch, 0 = without the game's depth-stencil
 extern int g_afr;
 double XrNativePeriodMs();   // xr_runtime.cpp: the headset's shortest display period seen (0 = not known yet)
 

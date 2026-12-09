@@ -27,6 +27,7 @@
 #include "fovdlss.h"
 
 namespace so6vr {
+extern int g_hudDepth;   // framecap.cpp. HudDepthStencil: 1 = the redirected UI keeps the game's depth-stencil, 0 = bound without (test)
 
 bool D12Active();
 void DumpEyeBmp(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, const wchar_t* path, bool alpha);
@@ -157,8 +158,10 @@ std::mutex g_hudMu; HudSet* g_hudSet = nullptr; bool g_hudFailed = false;
 struct RtvInfo { ID3D12Resource* res; DXGI_FORMAT fmt; UINT64 w; UINT h; };
 std::shared_mutex g_rtvMu; std::unordered_map<SIZE_T, RtvInfo> g_rtvMap;
 std::shared_mutex g_bbMu; std::vector<ID3D12Resource*> g_bbs;
-struct HudList { bool afr = false; bool opener = false; void* cl = nullptr; ID3D12Resource* bb = nullptr; DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN; bool cur = false, hud = false; int draws = 0; HudSet* set = nullptr; bool hasDs = false; D3D12_CPU_DESCRIPTOR_HANDLE ds{}; };
+struct HudList { int nBb = 0; bool afr = false; bool opener = false; void* cl = nullptr; ID3D12Resource* bb = nullptr; DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN; bool cur = false, hud = false; int draws = 0; HudSet* set = nullptr; bool hasDs = false; D3D12_CPU_DESCRIPTOR_HANDLE ds{}; };
 thread_local HudList t_hl;
+std::atomic<int> g_hudTrace{0};   // 1 = armed by a dump, 2 = this frame is being written, 0 = off
+std::atomic<int> s_trLines{0};
 struct ListHud { HudSet* set; bool afr; };
 std::mutex g_hlMu; std::unordered_map<void*, ListHud> g_listSet; HudSet* g_frameSet = nullptr; bool g_frameAfr = false; HudSet* g_afrSnap = nullptr;
 std::atomic<uint64_t> s_hudAfr{0};
@@ -683,6 +686,8 @@ void D12HudOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b) {
         if (!wrap) s_realRtUse++; else D12WrapNoteOpener(cl, b[i].Transition.pResource);
         HudList& s = t_hl; if (s.cl != cl) { s = HudList{}; s.cl = cl; }
         s.opener = true; g_openerTick.store(GetTickCount64(), std::memory_order_relaxed);
+        { int t = g_hudTrace.load(); if (t == 1) { g_hudTrace = 2; LOGI("ui trace: frame starts (list %p takes the back buffer %p)", cl, (void*)b[i].Transition.pResource); }
+          else if (t == 2) { g_hudTrace = 0; LOGI("ui trace: frame ends (%d lines)", s_trLines.load()); } }
     }
 }
 // After the game's OMSetRenderTargets on a list being recorded: the handles the SHADOW list must bind instead.
@@ -696,7 +701,7 @@ const D3D12_CPU_DESCRIPTOR_HANDLE* D12HudOnSetRT(ID3D12GraphicsCommandList* cl, 
     { std::shared_lock<std::shared_mutex> l(g_rtvMu); auto it = g_rtvMap.find(rt[0].ptr); if (it == g_rtvMap.end()) return rt; inf = it->second; }
     { bool wrap = false; if (!D12IsGameBackBuffer(inf.res, &wrap)) return rt; if (!wrap) s_realRtUse++; }
     s_bbBinds++;
-    if (s.bb != inf.res) { s.bb = inf.res; s.draws = 0; s.hud = false; s.set = nullptr; }
+    if (s.bb != inf.res) { s.bb = inf.res; s.draws = 0; s.nBb = 0; s.hud = false; s.set = nullptr; }
     s.viewFmt = inf.fmt; s.cur = true;
     s.hasDs = ds != nullptr; if (ds) s.ds = *ds;
     if (!s.hud && !s.opener && g_d12Hud == 1 && g_config.hudLayer && GetTickCount64() - g_openerTick.load(std::memory_order_relaxed) < 500) {
@@ -736,12 +741,41 @@ void D12HudBeforeDraw(ID3D12GraphicsCommandList* cl) {
         sh->CopyResource(set->scene[1], s.bb);
         HudBarrier(sh, s.bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
-    if (mode != 2) sh->OMSetRenderTargets(1, &set->rtv, FALSE, s.hasDs ? &s.ds : nullptr);   // (the UI may use the game's depth-stencil: masks)
+    if (mode != 2) sh->OMSetRenderTargets(1, &set->rtv, FALSE, (s.hasDs && g_hudDepth) ? &s.ds : nullptr);   // (the UI may use the game's depth-stencil: masks)
     else { --t_d12Mirror; s.draws = 2; s.hud = false; s.cur = false; s_hudBounds++; return; }   // test mode 2: nothing else changes in this list
     --t_d12Mirror;
     s.hud = true; s.set = set; s_hudBounds++;
     { static std::atomic<int> said{0}; if (said++ < 4) LOGI("d12 hud: UI starts on list %p (thread %lu): back buffer %p, view format %d, depth-stencil %s", (void*)cl, GetCurrentThreadId(), (void*)s.bb, (int)s.viewFmt, s.hasDs ? "bound" : "none"); }
     std::lock_guard<std::mutex> l(g_hlMu); g_listSet[cl] = ListHud{ set, false };
+}
+// ---- UI draw trace (0.10.43) ---------------------------------------------------------------------------------------
+// Why: enemy level marks and health bars show on the flat screen but neither in the eye pictures nor on the HUD panel
+// (user, 2026-12-09). Fights cannot be staged on the test PC, so the build reports by itself:
+//  - every 5 s: draws into the back buffer after the scene (= UI) on the game's lists, how many of them went into the
+//    right-eye lists (= the HUD picture) and how many were left out there;
+//  - after a picture dump (F11 / panel): every such draw of the next frame, one log line each.
+// The dump also writes the back buffer as the game finished it (dumpNN_monitor.bmp).
+std::atomic<uint64_t> s_uiGame{0}, s_uiMirrored{0}, s_uiSkipped{0}, s_uiNoShadow{0}, s_uiFirst{0};
+thread_local D3D12_VIEWPORT t_hudVp{};
+void D12HudNoteViewport(const D3D12_VIEWPORT* v) { if (v) t_hudVp = *v; }
+void D12HudTraceArm() { s_trLines = 0; g_hudTrace = 1; }
+// kind: 0 DrawInstanced, 1 DrawIndexedInstanced, 2 ExecuteIndirect. a, b: vertex or index count, instances. After D12HudBeforeDraw.
+void D12HudTraceDraw(ID3D12GraphicsCommandList* cl, int kind, unsigned a, unsigned b, bool skippedInShadow) {
+    HudList& s = t_hl;
+    if (s.cl != cl || !s.cur) return;
+    const int n = ++s.nBb;
+    const bool first = s.opener && n == 1;   // the finished scene
+    ID3D12GraphicsCommandList5* sh = D12Shadow(cl);
+    if (first) s_uiFirst++; else { s_uiGame++; if (!sh) s_uiNoShadow++; else if (skippedInShadow) s_uiSkipped++; else s_uiMirrored++; }
+    if (g_hudTrace.load(std::memory_order_relaxed) == 2 && s_trLines.fetch_add(1) < 700)
+        LOGI("ui trace: list %p %s draw %d: %s %u x %u | viewport %.0f,%.0f %.0fx%.0f depth %.2f..%.2f | depth-stencil %s | %s | right-eye list: %s",
+             (void*)cl, s.opener ? "(frame's first)" : "(UI only)", n, kind == 0 ? "Draw" : kind == 1 ? "DrawIndexed" : "Indirect", a, b,
+             t_hudVp.TopLeftX, t_hudVp.TopLeftY, t_hudVp.Width, t_hudVp.Height, t_hudVp.MinDepth, t_hudVp.MaxDepth, s.hasDs ? "bound" : "none",
+             first ? "THE SCENE" : s.hud ? "UI -> HUD picture" : "UI, not redirected", !sh ? "none" : skippedInShadow ? "LEFT OUT" : "mirrored");
+}
+void D12HudTraceReport(char* buf, size_t size) {
+    snprintf(buf, size, "ui draws: %llu into the back buffer after the scene on the game's lists (scene draws %llu) | right-eye lists: %llu mirrored, %llu left out, %llu had no right-eye list | HudDepthStencil %d",
+             (unsigned long long)s_uiGame.exchange(0), (unsigned long long)s_uiFirst.exchange(0), (unsigned long long)s_uiMirrored.exchange(0), (unsigned long long)s_uiSkipped.exchange(0), (unsigned long long)s_uiNoShadow.exchange(0), g_hudDepth);
 }
 void D12HudOnClose(void* cl) { if (t_hl.cl == cl) t_hl = HudList{}; }
 void D12HudOnReset(void* cl) { D12WrapOnReset(cl); if (t_hl.cl == cl) t_hl = HudList{}; std::lock_guard<std::mutex> l(g_hlMu); g_listSet.erase(cl); }
