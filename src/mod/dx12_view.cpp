@@ -383,4 +383,10 @@ void D12ViewEndFrame(bool trace, double framesInInterval, bool interval) {
     }
 }
 
+// The CPU address of GPU address va if it lies in a mapped buffer the mod knows, with `bytes` readable from it (UI draw trace).
+const uint8_t* D12ViewCpuAt(UINT64 va, size_t bytes) {
+    Range r{}; if (!va || !Lookup(va, r) || !r.cpu) return nullptr;
+    if (va + bytes > r.va + r.size) return nullptr;
+    return r.cpu + (va - r.va);
+}
 } // namespace so6vr

@@ -24,8 +24,7 @@ namespace vrkit { namespace record { void RegisterMenuPage(const char* page, con
 #include "mod_paths.h"
 namespace fovdlss { extern int g_camMv; }
 namespace so6vr {
-void CameraRestorePoint(int which);   // wwm_camera.cpp
-extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix, g_frameCap, g_hudDepth, g_markTest;   // fast_aer.cpp, dx12_probe.cpp
+extern int g_aerSeamless, g_dlssPerEye, g_aerDebug, g_grassFix, g_frameCap;   // fast_aer.cpp, dx12_probe.cpp
 int HagsState();   // hags.cpp: 1 on, 0 off, -1 unknown
 bool D12WrapActive();   // dx12_bridge.cpp: the game draws off-screen behind a wrapper and the mod follows it
 extern std::atomic<bool> g_aimHeld;   // wwm_head.cpp
@@ -276,10 +275,6 @@ void Register() {
                 "Seconds between performance lines in wwmvr.log (0 = off).");
             { vrkit::Options::Get().AddInt(page, "FastAerSeamless", "Stereo Rebuild: seamless infill edges", &g_aerSeamless, 0, 1, 1,
                 "1 = the seamless-edges pass (thin objects are not doubled, no outline where the rebuilt\narea meets the real picture). 0 = off, to compare.");
-              vrkit::Options::Get().AddInt(page, "MarkTest", "Test: enemy marks (0 = normal)", &g_markTest, 0, 15, 1,
-                "Test for missing enemy level marks / health bars: each value leaves out one camera change.\n1 = culling frustum off (marks back, white at the edges).\nNEW candidates for the fix: 14 and 15. (2-13 are older tests.)");
-              vrkit::Options::Get().AddInt(page, "HudDepthStencil", "Test: HUD drawn with the game's depth", &g_hudDepth, 0, 1, 1,
-                "Test for missing enemy level marks / health bars. 1 = as always. 0 = the game's UI is drawn\ninto the HUD picture without the game's depth buffer: marks hidden by it would appear.");
               vrkit::Options::Get().AddInt(page, "FrameCap", "AFR / Stereo Rebuild: cap game to headset rate", &g_frameCap, 0, 1, 1,
                 "1 = the game is held to the headset's refresh rate in these modes, so the GPU keeps room\nfor the headset's own frames (smoother; fpsVR shows the full rate). 0 = the game runs free.");
               vrkit::Options::Get().AddInt(page, "DlssPerEye", "AFR / Stereo Rebuild: DLSS history per eye", &g_dlssPerEye, 0, 1, 1,
@@ -405,7 +400,7 @@ void MenuOnPresent(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     if (dt >= 0.5) { g_fps = g_frames / dt; g_frames = 0; g_last = now; }
 
     static int retry = 0;
-    if (++retry % 300 == 1) { vrkit::input::InstallHooks(); vrkit::input::SetGameReadCallback([] { CameraRestorePoint(1); }); }   // the game may load XInput late
+    if (++retry % 300 == 1) vrkit::input::InstallHooks();   // the game may load XInput late
     // Gamepad: a combo held for 0.3 s = flat screen <-> the 3D mode used before (L3 + LT until 0.10.33, now a choice). For screens
     // that do not work in 3D and that nobody can send a save for (online game). Config FlatToggleCombo = false: off.
     if (g_flatCombo) {

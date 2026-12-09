@@ -760,18 +760,55 @@ thread_local D3D12_VIEWPORT t_hudVp{};
 void D12HudNoteViewport(const D3D12_VIEWPORT* v) { if (v) t_hudVp = *v; }
 void D12HudTraceArm() { s_trLines = 0; g_hudTrace = 1; }
 // kind: 0 DrawInstanced, 1 DrawIndexedInstanced, 2 ExecuteIndirect. a, b: vertex or index count, instances. After D12HudBeforeDraw.
-void D12HudTraceDraw(ID3D12GraphicsCommandList* cl, int kind, unsigned a, unsigned b, bool skippedInShadow) {
+// What the list has set, as far as the trace needs it (noted by the pass-through hooks in dx12_mirror.cpp; only lists with
+// a right-eye list are noted, i.e. Native stereo).
+struct HudNotes { void* cl = nullptr; void* pso = nullptr; void* rs = nullptr; D3D12_RECT sc{}; UINT stencil = 0; UINT64 vb = 0; UINT vbSize = 0, vbStride = 0; UINT64 ib = 0; UINT ibSize = 0; int ibFmt = 0; UINT64 tab[6] = {}; };
+thread_local HudNotes t_hn;
+static HudNotes& Notes(void* cl) { if (t_hn.cl != cl) { t_hn = HudNotes{}; t_hn.cl = cl; } return t_hn; }
+int D12HudNotePso(void* cl, void* p) { Notes(cl).pso = p; return 0; }
+int D12HudNoteRootSig(void* cl, void* p) { Notes(cl).rs = p; return 0; }
+int D12HudNoteScissor(void* cl, UINT n, const D3D12_RECT* r) { if (n && r) Notes(cl).sc = r[0]; return 0; }
+int D12HudNoteStencil(void* cl, UINT r) { Notes(cl).stencil = r; return 0; }
+int D12HudNoteVb(void* cl, UINT slot, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) { if (slot == 0 && n && v) { HudNotes& h = Notes(cl); h.vb = v[0].BufferLocation; h.vbSize = v[0].SizeInBytes; h.vbStride = v[0].StrideInBytes; } return 0; }
+int D12HudNoteIb(void* cl, const D3D12_INDEX_BUFFER_VIEW* v) { HudNotes& h = Notes(cl); if (v) { h.ib = v->BufferLocation; h.ibSize = v->SizeInBytes; h.ibFmt = (int)v->Format; } else h.ib = 0; return 0; }
+int D12HudNoteTable(void* cl, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE hnd) { if (i < 6) Notes(cl).tab[i] = hnd.ptr; return 0; }
+const uint8_t* D12ViewCpuAt(UINT64 va, size_t bytes);   // dx12_view.cpp
+// kind: 0 DrawInstanced (a vertices, b instances, s0 first vertex), 1 DrawIndexedInstanced (a indices, b instances, s0 first index,
+// s1 base vertex), 2 ExecuteIndirect. After D12HudBeforeDraw.
+void D12HudTraceDraw(ID3D12GraphicsCommandList* cl, int kind, unsigned a, unsigned b, bool skippedInShadow, unsigned s0, int s1) {
     HudList& s = t_hl;
     if (s.cl != cl || !s.cur) return;
     const int n = ++s.nBb;
     const bool first = s.opener && n == 1;   // the finished scene
     ID3D12GraphicsCommandList5* sh = D12Shadow(cl);
     if (first) s_uiFirst++; else { s_uiGame++; if (!sh) s_uiNoShadow++; else if (skippedInShadow) s_uiSkipped++; else s_uiMirrored++; }
-    if (g_hudTrace.load(std::memory_order_relaxed) == 2 && s_trLines.fetch_add(1) < 700)
-        LOGI("ui trace: list %p %s draw %d: %s %u x %u | viewport %.0f,%.0f %.0fx%.0f depth %.2f..%.2f | depth-stencil %s | %s | right-eye list: %s",
-             (void*)cl, s.opener ? "(frame's first)" : "(UI only)", n, kind == 0 ? "Draw" : kind == 1 ? "DrawIndexed" : "Indirect", a, b,
-             t_hudVp.TopLeftX, t_hudVp.TopLeftY, t_hudVp.Width, t_hudVp.Height, t_hudVp.MinDepth, t_hudVp.MaxDepth, s.hasDs ? "bound" : "none",
-             first ? "THE SCENE" : s.hud ? "UI -> HUD picture" : "UI, not redirected", !sh ? "none" : skippedInShadow ? "LEFT OUT" : "mirrored");
+    if (g_hudTrace.load(std::memory_order_relaxed) != 2 || s_trLines.fetch_add(1) >= 900) return;
+    // where the draw lands: the first two floats of its vertices (read from the game's mapped vertex buffer, if it is one)
+    char geo[260] = "no vertex data";
+    const HudNotes& h = Notes(cl);
+    if (kind != 2 && h.vb && h.vbStride >= 8 && h.vbStride <= 256) {
+        float mn[2] = { 1e30f, 1e30f }, mx[2] = { -1e30f, -1e30f }, f0[6] = {}; int got = 0;
+        const unsigned cnt = a < 96 ? a : 96;
+        for (unsigned k = 0; k < cnt; ++k) {
+            long long vi = -1;
+            if (kind == 0) vi = (long long)s0 + k;
+            else if (h.ib) { const unsigned isz = h.ibFmt == 57 /* R16_UINT */ ? 2 : 4; const uint8_t* ip = D12ViewCpuAt(h.ib + (UINT64)(s0 + k) * isz, isz);
+                             if (ip) { unsigned ix = 0; memcpy(&ix, ip, isz); vi = (long long)ix + s1; } }
+            if (vi < 0) continue;
+            const uint8_t* vp = D12ViewCpuAt(h.vb + (UINT64)vi * h.vbStride, h.vbStride >= 24 ? 24 : 8);
+            if (!vp) continue;
+            float xy[2]; memcpy(xy, vp, 8);
+            if (!got && h.vbStride >= 24) memcpy(f0, vp, 24); else if (!got) memcpy(f0, vp, 8);
+            for (int q = 0; q < 2; ++q) { if (xy[q] < mn[q]) mn[q] = xy[q]; if (xy[q] > mx[q]) mx[q] = xy[q]; }
+            got++;
+        }
+        if (got) snprintf(geo, sizeof(geo), "x %.1f..%.1f y %.1f..%.1f (%d vertices read; first vertex %.3f %.3f %.3f %.3f %.3f %.3f)", mn[0], mx[0], mn[1], mx[1], got, f0[0], f0[1], f0[2], f0[3], f0[4], f0[5]);
+    }
+    LOGI("ui trace: list %p %s draw %d: %s %u x %u | %s | right-eye list: %s | ds %s | pso %p rs %p | scissor %ld,%ld-%ld,%ld | stencil %u | vb stride %u | tables %llx %llx %llx %llx | %s",
+         (void*)cl, s.opener ? "(first)" : "(UI only)", n, kind == 0 ? "Draw" : kind == 1 ? "DrawIndexed" : "Indirect", a, b,
+         first ? "THE SCENE" : s.hud ? "UI -> HUD picture" : "UI, not redirected", !sh ? "none" : skippedInShadow ? "LEFT OUT" : "mirrored", s.hasDs ? "bound" : "none",
+         h.pso, h.rs, h.sc.left, h.sc.top, h.sc.right, h.sc.bottom, h.stencil, h.vbStride,
+         (unsigned long long)h.tab[0], (unsigned long long)h.tab[1], (unsigned long long)h.tab[2], (unsigned long long)h.tab[3], geo);
 }
 void D12HudTraceReport(char* buf, size_t size) {
     snprintf(buf, size, "ui draws: %llu into the back buffer after the scene on the game's lists (scene draws %llu) | right-eye lists: %llu mirrored, %llu left out, %llu had no right-eye list | HudDepthStencil %d",

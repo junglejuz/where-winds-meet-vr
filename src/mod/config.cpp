@@ -280,7 +280,7 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "DebugFakeHeadPitchDeg")) g_fakePitchDeg = fv;
         else if (EqNoCase(key, "DebugFakeHeadMoveM")) g_fakeMoveM = fv;
         else if (EqNoCase(key, "MatchWindowAspect")) { extern int g_matchAspect; g_matchAspect = iv; }
-        else if (EqNoCase(key, "MarkTest")) { extern int g_markTest; g_markTest = iv; }   // wwm_camera.cpp: test for the missing enemy marks
+        else if (EqNoCase(key, "CameraKeepSize")) { extern int g_camKeepSize; g_camKeepSize = iv; }   // wwm_camera.cpp (1 = the culling camera keeps its own picture size; 0 = as before 0.10.48: enemy marks vanish)
         else if (EqNoCase(key, "CullFovMargin")) { extern float g_cullMargin; g_cullMargin = fv; }
         else if (EqNoCase(key, "FixCameraPosition")) { extern int g_fixCamPos; g_fixCamPos = iv; }
         else if (EqNoCase(key, "MirrorProjectionCamera")) { extern int g_mirrorProjCam; g_mirrorProjCam = iv; }
@@ -296,7 +296,6 @@ bool LoadConfigPath(const std::wstring& path, bool createDefault) {
         else if (EqNoCase(key, "SymmetricFov")) { extern int g_symmetricFov; g_symmetricFov = iv; }
         else if (EqNoCase(key, "FastAerDebug")) { extern int g_aerDebug; g_aerDebug = iv; }
         else if (EqNoCase(key, "FastAerSeamless")) { extern int g_aerSeamless; g_aerSeamless = iv; }
-        else if (EqNoCase(key, "HudDepthStencil")) { extern int g_hudDepth; g_hudDepth = iv; }   // test: 0 = the redirected UI is bound without the game's depth-stencil
         else if (EqNoCase(key, "FrameCap")) { extern int g_frameCap; g_frameCap = iv; }   // alternate-eye modes: 1 = headset refresh rate, 0 = off, N = N fps
         else if (EqNoCase(key, "DlssPerEye")) { extern int g_dlssPerEye; g_dlssPerEye = iv; }
         else if (EqNoCase(key, "FastAerHistory")) { extern int g_aerHistory; g_aerHistory = iv; }

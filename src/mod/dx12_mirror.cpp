@@ -22,6 +22,8 @@ int g_d12Test = 0;
 void D12DepthOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b); void D12HudOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b); void D12HistOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b);
 void D12CopyNote(ID3D12Resource* d, ID3D12Resource* s); void D12CopyDump(const D3D12_TEXTURE_COPY_LOCATION* d, const D3D12_TEXTURE_COPY_LOCATION* s);
 uint64_t D12ViewRangeGen(); bool D12ShadowSkipClear(D3D12_CPU_DESCRIPTOR_HANDLE h);
+int D12HudNotePso(void* cl, void* p); int D12HudNoteRootSig(void* cl, void* p); int D12HudNoteScissor(void* cl, UINT n, const D3D12_RECT* r); int D12HudNoteStencil(void* cl, UINT r);
+int D12HudNoteVb(void* cl, UINT slot, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v); int D12HudNoteIb(void* cl, const D3D12_INDEX_BUFFER_VIEW* v); int D12HudNoteTable(void* cl, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE hnd);   // dx12_bridge.cpp (UI draw trace)
 std::atomic<uint64_t> s_twinStale{0};
 
 namespace {
@@ -256,10 +258,10 @@ HK(16, CopyTextureRegion, void, (CL* c, const D3D12_TEXTURE_COPY_LOCATION* d, UI
 HK(18, CopyTiles, void, (CL* c, ID3D12Resource* t, const D3D12_TILED_RESOURCE_COORDINATE* sc, const D3D12_TILE_REGION_SIZE* rs, ID3D12Resource* b, UINT64 off, D3D12_TILE_COPY_FLAGS f), (c, t, sc, rs, b, off, f), CopyTiles(t, sc, rs, b, off, f))
 HK(19, ResolveSubresource, void, (CL* c, ID3D12Resource* d, UINT ds, ID3D12Resource* s, UINT ss, DXGI_FORMAT f), (c, d, ds, s, ss, f), ResolveSubresource(d, ds, s, ss, f))
 HK(20, IASetPrimitiveTopology, void, (CL* c, D3D12_PRIMITIVE_TOPOLOGY t), (c, t), IASetPrimitiveTopology(t))
-HK(22, RSSetScissorRects, void, (CL* c, UINT n, const D3D12_RECT* r), (c, n, r), RSSetScissorRects(n, r))
+HK(22, RSSetScissorRects, void, (CL* c, UINT n, const D3D12_RECT* r), (c, n, r), RSSetScissorRects((D12HudNoteScissor(c, n, r), n), r))
 HK(23, OMSetBlendFactor, void, (CL* c, const FLOAT* f), (c, f), OMSetBlendFactor(f))
-HK(24, OMSetStencilRef, void, (CL* c, UINT r), (c, r), OMSetStencilRef(r))
-HK(25, SetPipelineState, void, (CL* c, ID3D12PipelineState* p), (c, p), SetPipelineState(p))
+HK(24, OMSetStencilRef, void, (CL* c, UINT r), (c, r), OMSetStencilRef((D12HudNoteStencil(c, r), r)))
+HK(25, SetPipelineState, void, (CL* c, ID3D12PipelineState* p), (c, p), SetPipelineState((D12HudNotePso(c, p), p)))
 typedef void(STDMETHODCALLTYPE* PFN_ResourceBarrier)(CL* c, UINT n, const D3D12_RESOURCE_BARRIER* b); PFN_ResourceBarrier o_ResourceBarrier = nullptr;
 void STDMETHODCALLTYPE hk_ResourceBarrier(CL* c, UINT n, const D3D12_RESOURCE_BARRIER* b) {
     o_ResourceBarrier(c, n, b);
@@ -272,9 +274,9 @@ void STDMETHODCALLTYPE hk_ResourceBarrier(CL* c, UINT n, const D3D12_RESOURCE_BA
 HK(27, ExecuteBundle, void, (CL* c, ID3D12GraphicsCommandList* b), (c, b), ExecuteBundle(b))
 HK(28, SetDescriptorHeaps, void, (CL* c, UINT n, ID3D12DescriptorHeap* const* h), (c, n, h), SetDescriptorHeaps(n, h))
 HK(29, SetComputeRootSignature, void, (CL* c, ID3D12RootSignature* r), (c, r), SetComputeRootSignature(r))
-HK(30, SetGraphicsRootSignature, void, (CL* c, ID3D12RootSignature* r), (c, r), SetGraphicsRootSignature(r))
+HK(30, SetGraphicsRootSignature, void, (CL* c, ID3D12RootSignature* r), (c, r), SetGraphicsRootSignature((D12HudNoteRootSig(c, r), r)))
 HK(31, SetComputeRootDescriptorTable, void, (CL* c, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h), (c, i, h), SetComputeRootDescriptorTable(i, h))
-HK(32, SetGraphicsRootDescriptorTable, void, (CL* c, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h), (c, i, h), SetGraphicsRootDescriptorTable(i, h))
+HK(32, SetGraphicsRootDescriptorTable, void, (CL* c, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h), (c, i, h), SetGraphicsRootDescriptorTable((D12HudNoteTable(c, i, h), i), h))
 HK(33, SetComputeRoot32BitConstant, void, (CL* c, UINT i, UINT d, UINT o), (c, i, d, o), SetComputeRoot32BitConstant(i, d, o))
 HK(34, SetGraphicsRoot32BitConstant, void, (CL* c, UINT i, UINT d, UINT o), (c, i, d, o), SetGraphicsRoot32BitConstant(i, d, o))
 HK(35, SetComputeRoot32BitConstants, void, (CL* c, UINT i, UINT n, const void* d, UINT o), (c, i, n, d, o), SetComputeRoot32BitConstants(i, n, d, o))
@@ -284,8 +286,8 @@ HK(39, SetComputeRootShaderResourceView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL
 HK(40, SetGraphicsRootShaderResourceView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL_ADDRESS a), (c, i, a), SetGraphicsRootShaderResourceView(i, a))
 HK(41, SetComputeRootUnorderedAccessView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL_ADDRESS a), (c, i, a), SetComputeRootUnorderedAccessView(i, a))
 HK(42, SetGraphicsRootUnorderedAccessView, void, (CL* c, UINT i, D3D12_GPU_VIRTUAL_ADDRESS a), (c, i, a), SetGraphicsRootUnorderedAccessView(i, a))
-HK(43, IASetIndexBuffer, void, (CL* c, const D3D12_INDEX_BUFFER_VIEW* v), (c, v), IASetIndexBuffer(v))
-HK(44, IASetVertexBuffers, void, (CL* c, UINT s, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v), (c, s, n, v), IASetVertexBuffers(s, n, v))
+HK(43, IASetIndexBuffer, void, (CL* c, const D3D12_INDEX_BUFFER_VIEW* v), (c, v), IASetIndexBuffer((D12HudNoteIb(c, v), v)))
+HK(44, IASetVertexBuffers, void, (CL* c, UINT s, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v), (c, s, n, v), IASetVertexBuffers((D12HudNoteVb(c, s, n, v), s), n, v))
 HK(45, SOSetTargets, void, (CL* c, UINT s, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v), (c, s, n, v), SOSetTargets(s, n, v))
 typedef void(STDMETHODCALLTYPE* PFN_ClearDepthStencilView)(CL* c, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 s, UINT n, const D3D12_RECT* r); PFN_ClearDepthStencilView o_ClearDepthStencilView = nullptr;
 void STDMETHODCALLTYPE hk_ClearDepthStencilView(CL* c, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 s, UINT n, const D3D12_RECT* r) {
