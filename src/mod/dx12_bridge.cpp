@@ -158,10 +158,10 @@ std::mutex g_hudMu; HudSet* g_hudSet = nullptr; bool g_hudFailed = false;
 struct RtvInfo { ID3D12Resource* res; DXGI_FORMAT fmt; UINT64 w; UINT h; };
 std::shared_mutex g_rtvMu; std::unordered_map<SIZE_T, RtvInfo> g_rtvMap;
 std::shared_mutex g_bbMu; std::vector<ID3D12Resource*> g_bbs;
-struct HudList { int marks = 0; bool vpMoved = false, copied = false, gaveAway = false; int nBb = 0; bool afr = false; bool opener = false; void* cl = nullptr; ID3D12Resource* bb = nullptr; DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN; bool cur = false, hud = false; int draws = 0; HudSet* set = nullptr; bool hasDs = false; D3D12_CPU_DESCRIPTOR_HANDLE ds{}; };
+struct HudList { bool late = false; int marks = 0; bool vpMoved = false, copied = false, gaveAway = false; int nBb = 0; bool afr = false; bool opener = false; void* cl = nullptr; ID3D12Resource* bb = nullptr; DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN; bool cur = false, hud = false; int draws = 0; HudSet* set = nullptr; bool hasDs = false; D3D12_CPU_DESCRIPTOR_HANDLE ds{}; };
 thread_local HudList t_hl;
 std::atomic<int> g_hudTrace{0};   // 1 = armed by a dump, 2 = this frame is being written, 0 = off
-std::atomic<int> s_trLines{0};
+std::atomic<int> s_trLines{0}, s_trOpens{0};
 struct ListHud { HudSet* set; bool afr; };
 std::mutex g_hlMu; std::unordered_map<void*, ListHud> g_listSet; HudSet* g_frameSet = nullptr; bool g_frameAfr = false; HudSet* g_afrSnap = nullptr;
 std::atomic<uint64_t> s_hudAfr{0};
@@ -678,12 +678,13 @@ static bool AfrHudWanted() { return g_afr && g_config.activeMode == Config::Nati
 // their own) draws only UI - its first draw too (headset test of 0.10.14: a copy of the menu fixed in the left
 // eye, the portrait flickering: the second list's first draw was taken for "the scene" and the left scene copy
 // was made again with the first list's UI in it).
+extern int g_worldMarks;
 static void MarkSceneCopies(ID3D12GraphicsCommandList* cl, ID3D12GraphicsCommandList5* sh, HudList& s, D3D12_RESOURCE_STATES clState, D3D12_RESOURCE_STATES shState);   // "world marks" below
 void D12HudOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b) {
     for (UINT i = 0; i < n; ++i) {
         if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && (b[i].Transition.StateBefore & D3D12_RESOURCE_STATE_RENDER_TARGET) && b[i].Transition.StateAfter == D3D12_RESOURCE_STATE_PRESENT) {
             HudList& m = t_hl;   // the frame's first list gives the back buffer away: marks but no HUD draw in it -> the eye pictures now
-            if (m.cl == cl && m.opener && m.bb == b[i].Transition.pResource && !m.hud && !m.copied && m.marks) {
+            if (m.cl == cl && (m.opener || m.late) && m.bb == b[i].Transition.pResource && !m.hud && !m.copied && (m.marks || (g_worldMarks && m.opener && m.draws >= 1 && g_d12Hud == 1 && g_config.hudLayer))) {
                 m.gaveAway = true;
                 if (ID3D12GraphicsCommandList5* sh = D12Shadow((ID3D12GraphicsCommandList*)cl)) MarkSceneCopies((ID3D12GraphicsCommandList*)cl, sh, m, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
             }
@@ -693,9 +694,9 @@ void D12HudOnBarrier(void* cl, UINT n, const D3D12_RESOURCE_BARRIER* b) {
         if (!D12IsGameBackBuffer(b[i].Transition.pResource, &wrap)) continue;
         if (!wrap) s_realRtUse++; else D12WrapNoteOpener(cl, b[i].Transition.pResource);
         HudList& s = t_hl; if (s.cl != cl) { s = HudList{}; s.cl = cl; }
-        s.opener = true; g_openerTick.store(GetTickCount64(), std::memory_order_relaxed);
-        { int t = g_hudTrace.load(); if (t == 1) { g_hudTrace = 2; LOGI("ui trace: frame starts (list %p takes the back buffer %p)", cl, (void*)b[i].Transition.pResource); }
-          else if (t == 2) { g_hudTrace = 0; LOGI("ui trace: frame ends (%d lines)", s_trLines.load()); } }
+        s.opener = true; s.gaveAway = false; g_openerTick.store(GetTickCount64(), std::memory_order_relaxed);
+        // (the trace runs from the arming over three frame starts: lists after the first are recorded on other threads, also before it)
+        if (g_hudTrace.load() == 2) { const int k = ++s_trOpens; if (k >= 3) { g_hudTrace = 0; LOGI("ui trace: ends (%d lines)", s_trLines.load()); } else LOGI("ui trace: frame starts (list %p takes the back buffer %p)", cl, (void*)b[i].Transition.pResource); }
     }
 }
 // After the game's OMSetRenderTargets on a list being recorded: the handles the SHADOW list must bind instead.
@@ -709,13 +710,18 @@ const D3D12_CPU_DESCRIPTOR_HANDLE* D12HudOnSetRT(ID3D12GraphicsCommandList* cl, 
     { std::shared_lock<std::shared_mutex> l(g_rtvMu); auto it = g_rtvMap.find(rt[0].ptr); if (it == g_rtvMap.end()) return rt; inf = it->second; }
     { bool wrap = false; if (!D12IsGameBackBuffer(inf.res, &wrap)) return rt; if (!wrap) s_realRtUse++; }
     s_bbBinds++;
-    if (s.bb != inf.res) { s.bb = inf.res; s.draws = 0; s.nBb = 0; s.marks = 0; s.vpMoved = s.copied = s.gaveAway = false; s.hud = false; s.set = nullptr; }
+    if (s.bb != inf.res) { s.bb = inf.res; s.draws = 0; s.nBb = 0; s.marks = 0; s.late = false; s.vpMoved = s.copied = s.gaveAway = false; s.hud = false; s.set = nullptr; }
     s.viewFmt = inf.fmt; s.cur = true;
     s.hasDs = ds != nullptr; if (ds) s.ds = *ds;
     if (!s.hud && !s.opener && g_d12Hud == 1 && g_config.hudLayer && GetTickCount64() - g_openerTick.load(std::memory_order_relaxed) < 500) {
         ID3D12GraphicsCommandList5* sh = D12Shadow(cl); const bool afr = !sh && AfrHudWanted();
+        // 0.10.50: with world marks the redirect waits for the list's first draw that is not an enemy mark (D12HudBeforeDraw):
+        // while the game is busy it splits its UI over several lists, and the marks continue in the lists after the first.
+        if (g_worldMarks && (sh || afr)) { if (!s.late) { s.late = true; s_hudLate++; } s.draws = 1; }
+        else {
         HudSet* set = (sh || afr) ? EnsureHudSet(s.bb, s.viewFmt) : nullptr;
         if (set) { s.hud = true; s.afr = afr; s.set = set; s_hudLate++; std::lock_guard<std::mutex> l(g_hlMu); g_listSet[cl] = ListHud{ set, afr }; }
+        }
     }
     if (s.hud && s.set) { *sub = s.set->rtv; s_hudRebinds++; *gameToo = s.afr; return sub; }
     return rt;
@@ -747,7 +753,7 @@ const uint8_t* D12ViewCpuAt(UINT64 va, size_t bytes);   // dx12_view.cpp
 // Alternate-eye modes: the game's camera is the drawn eye, the marks are in its picture where they belong.
 int g_worldMarks = 2;   // config WorldMarks: 0 = on the HUD panel (as before), 1 = in the eye pictures, 2 = and with their distance
 extern std::atomic<float> g_d12EyeOffX, g_d12TanSum;   // wwm_stereo.cpp: eye-to-eye distance in game units, left + right tangent of an eye's view
-std::atomic<uint64_t> s_markDraws{0}, s_markFrames{0}, s_markLate{0}; std::atomic<float> s_markDist{0}, s_markShift{0};
+std::atomic<uint64_t> s_markDraws{0}, s_markFrames{0}, s_markLate{0}, s_markLateDraws{0}, s_markRecopies{0}, s_sceneOnly{0}; std::atomic<float> s_markDist{0}, s_markShift{0};
 static bool MarkZ(void* cl, int kind, unsigned s0, int s1, float* z) {
     const HudNotes& h = Notes(cl);
     if (kind == 2 || !h.vb || h.vbStride != 32) return false;
@@ -771,7 +777,9 @@ static void MarkSceneCopies(ID3D12GraphicsCommandList* cl, ID3D12GraphicsCommand
     HudBarrier(sh, s.bb, shState, D3D12_RESOURCE_STATE_COPY_SOURCE); sh->CopyResource(set->scene[1], s.bb); HudBarrier(sh, s.bb, D3D12_RESOURCE_STATE_COPY_SOURCE, shState);
     if (s.vpMoved && t_hudVp.Width > 0) { sh->RSSetViewports(1, &t_hudVp); s.vpMoved = false; }
     --t_d12Mirror;
-    s.copied = true; s_markLate++;
+    if (!s.marks) { s_sceneOnly++; return; }   // (the scene alone: only so that later lists' HUD meets this frame's pictures)
+    s.copied = true;
+    if (s.late) s_markRecopies++; else s_markLate++;
     std::lock_guard<std::mutex> l(g_hlMu); if (!g_listSet.count(cl)) g_listSet[cl] = ListHud{ set, false };
 }
 // Before a draw of the game on a list being recorded. kind, s0, s1: as in D12HudTraceDraw.
@@ -785,11 +793,11 @@ void D12HudBeforeDraw(ID3D12GraphicsCommandList* cl, int kind, unsigned s0, int 
     // holds the picture without UI = the eye picture; the monitor shows no UI in this mode).
     const bool afr = !sh && AfrHudWanted();   // (only while the headset really shows these frames)
     if (!sh && !afr) return;
-    if (g_worldMarks && s.opener && !s.copied) {   // an enemy mark stays in the eye pictures (see "world marks" above)
+    if (g_worldMarks && (s.opener || s.late) && !s.copied) {   // an enemy mark stays in the eye pictures (see "world marks" above)
         float z = 0;
         if (MarkZ(cl, kind, s0, s1, &z)) {
-            if (!s.marks++) s_markFrames++;
-            s_markDraws++;
+            if (!s.marks++ && s.opener) s_markFrames++;
+            s_markDraws++; if (s.late) s_markLateDraws++;
             if (sh && g_worldMarks == 2 && t_hudVp.Width > 0) {
                 float dist = z + 2000.0f; if (!(dist > 0.5f)) dist = 0.5f; if (dist > 2000.0f) dist = 2000.0f;
                 const float eye = g_d12EyeOffX.load(std::memory_order_relaxed), tans = g_d12TanSum.load(std::memory_order_relaxed);
@@ -813,7 +821,10 @@ void D12HudBeforeDraw(ID3D12GraphicsCommandList* cl, int kind, unsigned s0, int 
     }
     ++t_d12Mirror;
     const int mode = g_d12Hud;   // 1 = all; test: 2 = only the scene copies, 3 = only the UI redirect
-    if (mode != 3) {
+    // (a later list without marks takes no eye pictures: the game's back buffer holds HUD of the lists before it by then.
+    //  One with marks does: marks come before all HUD, so the back buffer is still the scene with every mark so far.)
+    if (mode != 3 && !(s.late && !s.marks)) {
+        if (s.late) s_markRecopies++;
         HudBarrier(cl, s.bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         cl->CopyResource(set->scene[0], s.bb);
         HudBarrier(cl, s.bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -836,7 +847,7 @@ void D12HudBeforeDraw(ID3D12GraphicsCommandList* cl, int kind, unsigned s0, int 
 //  - after a picture dump (F11 / panel): every such draw of the next frame, one log line each.
 // The dump also writes the back buffer as the game finished it (dumpNN_monitor.bmp).
 std::atomic<uint64_t> s_uiGame{0}, s_uiMirrored{0}, s_uiSkipped{0}, s_uiNoShadow{0}, s_uiFirst{0};
-void D12HudTraceArm() { s_trLines = 0; g_hudTrace = 1; }
+void D12HudTraceArm() { s_trLines = 0; s_trOpens = 0; g_hudTrace = 2; }
 // kind: 0 DrawInstanced, 1 DrawIndexedInstanced, 2 ExecuteIndirect. a, b: vertex or index count, instances. After D12HudBeforeDraw.
 // kind: 0 DrawInstanced (a vertices, b instances, s0 first vertex), 1 DrawIndexedInstanced (a indices, b instances, s0 first index,
 // s1 base vertex), 2 ExecuteIndirect. After D12HudBeforeDraw.
@@ -878,13 +889,13 @@ void D12HudTraceDraw(ID3D12GraphicsCommandList* cl, int kind, unsigned a, unsign
 void D12HudTraceReport(char* buf, size_t size) {
     snprintf(buf, size, "ui draws: %llu into the back buffer after the scene on the game's lists (scene draws %llu) | right-eye lists: %llu mirrored, %llu left out, %llu had no right-eye list | HudDepthStencil %d",
              (unsigned long long)s_uiGame.exchange(0), (unsigned long long)s_uiFirst.exchange(0), (unsigned long long)s_uiMirrored.exchange(0), (unsigned long long)s_uiSkipped.exchange(0), (unsigned long long)s_uiNoShadow.exchange(0), g_hudDepth);
-    { size_t k = strlen(buf); snprintf(buf + k, size - k, " | world marks (WorldMarks %d): %llu draws kept in the eye pictures in %llu frames (%llu frames without a HUD draw in the first list), last distance %.1f, right eye moved %.1f px",
-                                        g_worldMarks, (unsigned long long)s_markDraws.exchange(0), (unsigned long long)s_markFrames.exchange(0), (unsigned long long)s_markLate.exchange(0), s_markDist.load(), s_markShift.load()); }
+    { size_t k = strlen(buf); snprintf(buf + k, size - k, " | world marks (WorldMarks %d): %llu draws kept in the eye pictures (%llu of them in later lists) in %llu frames; eye pictures taken late: %llu at the end of the first list, %llu in later lists, %llu of the scene alone; last distance %.1f, right eye moved %.1f px",
+                                        g_worldMarks, (unsigned long long)s_markDraws.exchange(0), (unsigned long long)s_markLateDraws.exchange(0), (unsigned long long)s_markFrames.exchange(0), (unsigned long long)s_markLate.exchange(0), (unsigned long long)s_markRecopies.exchange(0), (unsigned long long)s_sceneOnly.exchange(0), s_markDist.load(), s_markShift.load()); }
 }
 void D12HudOnClose(void* cl) {
     HudList& m = t_hl;
     if (m.cl != cl) return;
-    if (m.opener && !m.hud && !m.copied && !m.gaveAway && m.marks && m.bb)   // marks, no HUD draw, the back buffer still a render target
+    if ((m.opener || m.late) && !m.hud && !m.copied && !m.gaveAway && m.bb && (m.marks || (g_worldMarks && m.opener && m.draws >= 1 && g_d12Hud == 1 && g_config.hudLayer)))   // marks (or the scene alone), no HUD draw, the back buffer still a render target
         if (ID3D12GraphicsCommandList5* sh = D12Shadow((ID3D12GraphicsCommandList*)cl)) MarkSceneCopies((ID3D12GraphicsCommandList*)cl, sh, m, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
     t_hl = HudList{};
 }

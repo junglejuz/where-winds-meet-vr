@@ -53,3 +53,25 @@ of enemies out of view are drawn too, far outside the picture. The marks are the
 
 Not known: whether "distance = value + 2000" is exact (the log's `world marks:` line shows the last distance and shift).
 The quest and chest markers have the value 0 and stay on the HUD panel.
+
+## 0.10.50: marks in the lists after the first
+
+User's test of 0.10.49: the marks are over the enemies, but with a lock-on the locked enemy's bar and level showed in the
+world and on the HUD panel. His dumps (dump02 calm, dump03 locked on):
+
+- Calm: one list holds the scene, all mark draws, then about 120 HUD draws. 0.10.49's rule covers it.
+- Busy (lock-on, fight): the game splits the UI over several lists, recorded on other threads. The first list holds the
+  scene and 0 to 2 mark draws; the remaining mark draws open the next list, the HUD follows. 0.10.49 sent every list
+  after the first to the HUD picture as a whole, so most of the marks landed on the panel (dump03_hud_color shows bar,
+  level and three more marks there, dump03_eye_left only one mark box).
+
+Rule now: in a list after the first, the redirect to the HUD picture waits for the first draw that is not a mark. Marks
+before it stay in the back buffer (right-eye list: moved viewport as before). If the list had marks, the eye pictures are
+taken again at that draw, or at the list's end, so they hold the scene with every mark so far. A later list without marks
+takes no pictures: the game's back buffer holds HUD by then. The first list also takes the pictures at its end when it
+drew the scene alone (they were stale for that frame before).
+
+Assumption: every mark is drawn before the first HUD element of the frame. A mark-like draw (third vertex float not 0) at
+the start of a list that follows HUD draws would put the HUD into the left eye picture. Not seen in three full traces.
+
+The UI trace now runs from the dump over three frame starts, so lists recorded before the first list's barrier are in it.
