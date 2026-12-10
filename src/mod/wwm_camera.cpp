@@ -7,6 +7,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 #include <string>
 #include "wwm_camera.h"
 #include "MinHook.h"
@@ -41,7 +42,7 @@ int g_mirrorProjCam = 0;    // config MirrorProjectionCamera: also give the proj
 int g_camPosField = 1;      // config CameraPositionField: write the head-tracked position into the camera object
 float g_cullMargin = 1.0f;   // must stay 1: the engine builds the foliage batches' CURRENT screen matrix from this camera's projection (test 129)   // config CullFovMargin (0 = off)
 namespace {
-constexpr uintptr_t kSetTransform = 0xa845d0, kBuildProj = 0xa85f50, kVtPerspective = 0x5609878;
+// (build of 2026-11-14: SetTransform rva 0xa845d0, BuildProjection 0xa85f50, vtable 0x5609878 - found at run time now, see CameraInstallLate)
 const uint8_t kSigSetTransform[16] = {0x48,0x8b,0xc4,0x48,0x81,0xec,0xf8,0x00,0x00,0x00,0xc5,0xfc,0x10,0x02,0xc5,0xfc};
 const uint8_t kSigBuildProj[16]    = {0x48,0x8b,0xc4,0x53,0x48,0x81,0xec,0xc0,0x00,0x00,0x00,0xc5,0xfa,0x10,0x84,0x24};
 
@@ -220,25 +221,160 @@ void __fastcall hk_BuildProj(void* cam, int w, int h, float l, float r, float d,
     o_BuildProj(cam, w, h, l, r, d, u, n, f);
 }
 
-bool CheckSig(uintptr_t rva, const uint8_t* sig, const char* name) {
-    uint8_t cur[16]; SIZE_T got = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), (void*)(g_base + rva), cur, 16, &got) || got != 16 || memcmp(cur, sig, 16) != 0) {
-        LOGE("camera: %s at rva %llx has unexpected bytes (game updated or still packed); not hooked", name, (unsigned long long)rva);
-        return false;
+// ---- finding the engine's camera functions (0.10.51) ----------------------------------------------------------------
+// No fixed addresses: the game is updated often and every build moves its code (0.10.50 on the update of 2026-12-10:
+// "unexpected bytes ... not hooked", no head tracking, no stereo). Found at run time instead:
+//  - SetTransform: virtual function 8 of Messiah::PerspectiveCamera. The class is found by its RTTI name, from there
+//    its vtable (type descriptor -> complete object locator -> the pointer in front of the vtable).
+//  - BuildProjection is not virtual: found by the bytes of its first instructions, among several hits the one closest
+//    to SetTransform (same source file of the engine, 0x1980 bytes apart in the build of 2026-11-14).
+// The first 16 bytes of both are also checked, and a search for them is the fallback for the other way to find each.
+struct Reg { uintptr_t a; size_t n; bool exec; };
+std::vector<Reg> ImageRegions() {
+    std::vector<Reg> out;
+    IMAGE_DOS_HEADER dos{}; IMAGE_NT_HEADERS64 nt{}; SIZE_T got = 0; size_t size = 0x10000000;
+    if (ReadProcessMemory(GetCurrentProcess(), (void*)g_base, &dos, sizeof(dos), &got) && got == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 && dos.e_lfanew < 0x1000 &&
+        ReadProcessMemory(GetCurrentProcess(), (void*)(g_base + dos.e_lfanew), &nt, sizeof(nt), &got) && got == sizeof(nt) && nt.Signature == IMAGE_NT_SIGNATURE && nt.OptionalHeader.SizeOfImage >= 0x10000)
+        size = nt.OptionalHeader.SizeOfImage;
+    for (uintptr_t a = g_base; a < g_base + size;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery((void*)a, &mbi, sizeof(mbi)) || !mbi.RegionSize) break;
+        const uintptr_t ra = (uintptr_t)mbi.BaseAddress; size_t rn = mbi.RegionSize;
+        if (ra + rn > g_base + size) rn = g_base + size - ra;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (mbi.Protect & 0xff)) {
+            const bool exec = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+            if (!out.empty() && out.back().a + out.back().n == ra && out.back().exec == exec) out.back().n += rn; else out.push_back(Reg{ ra, rn, exec });
+        }
+        a = ra + mbi.RegionSize;
     }
-    return true;
+    return out;
 }
+// f(buf, bytes, address of buf[0]) over the image's memory in pieces (copies: a page that goes away cannot fault us).
+// exec: 1 = code only, 0 = data only, -1 = all. Pieces overlap by 64 bytes; their start stays 8-aligned.
+template <class F> void ForImage(const std::vector<Reg>& regs, int exec, F f) {
+    const size_t kChunk = 4u << 20, kOver = 64;
+    std::vector<uint8_t> buf(kChunk + kOver);
+    for (const Reg& r : regs) {
+        if (exec >= 0 && (int)r.exec != exec) continue;
+        for (size_t off = 0; off < r.n; off += kChunk) {
+            const size_t want = (std::min)(kChunk + kOver, r.n - off); SIZE_T got = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), (void*)(r.a + off), buf.data(), want, &got) || got < 16) {
+                // (a piece with an unreadable page in it: page by page)
+                for (size_t p = 0; p < want; p += 4096) { const size_t w = (std::min)((size_t)4096, want - p); if (ReadProcessMemory(GetCurrentProcess(), (void*)(r.a + off + p), buf.data(), w, &got) && got >= 16) f(buf.data(), (size_t)got, r.a + off + p); }
+                continue;
+            }
+            f(buf.data(), (size_t)got, r.a + off);
+        }
+    }
+}
+// Addresses in the code where the bytes sig (mask 0 = any byte; sig[0] must be fixed) stand.
+std::vector<uintptr_t> FindCode(const std::vector<Reg>& regs, const uint8_t* sig, const uint8_t* mask, size_t n) {
+    std::vector<uintptr_t> out;
+    ForImage(regs, 1, [&](const uint8_t* b, size_t len, uintptr_t addr) {
+        if (len < n) return;
+        const uint8_t* end = b + (len - n) + 1;
+        for (const uint8_t* p = b; p < end && out.size() < 64;) {
+            p = (const uint8_t*)memchr(p, sig[0], (size_t)(end - p)); if (!p) break;
+            size_t i = 1; for (; i < n; ++i) if ((!mask || mask[i]) && p[i] != sig[i]) break;
+            if (i == n) { const uintptr_t a = addr + (size_t)(p - b); if (std::find(out.begin(), out.end(), a) == out.end()) out.push_back(a); }
+            ++p;
+        }
+    });
+    return out;
+}
+bool InCode(const std::vector<Reg>& regs, uintptr_t a) { for (const Reg& r : regs) if (r.exec && a >= r.a && a + 32 <= r.a + r.n) return true; return false; }
+// The vtables of the class with this RTTI name (".?AVName@Namespace@@"), main vtable (offset 0) only.
+std::vector<uintptr_t> RttiVtables(const std::vector<Reg>& regs, const char* mangled) {
+    std::vector<uintptr_t> tds, cols, vts; const size_t nl = strlen(mangled) + 1;   // (with the terminating 0)
+    ForImage(regs, -1, [&](const uint8_t* b, size_t len, uintptr_t addr) {
+        if (len < nl) return;
+        const uint8_t* end = b + (len - nl) + 1;
+        for (const uint8_t* p = b; p < end;) {
+            p = (const uint8_t*)memchr(p, mangled[0], (size_t)(end - p)); if (!p) break;
+            if (!memcmp(p, mangled, nl)) { const uintptr_t td = addr + (size_t)(p - b) - 16; if (std::find(tds.begin(), tds.end(), td) == tds.end()) tds.push_back(td); }
+            ++p;
+        }
+    });
+    if (tds.empty()) return vts;
+    ForImage(regs, -1, [&](const uint8_t* b, size_t len, uintptr_t addr) {   // complete object locators: signature 1, offset 0, type descriptor, own address
+        for (size_t o = (4 - (addr & 3)) & 3; o + 24 <= len; o += 4) {
+            uint32_t v[6]; memcpy(v, b + o, 24);
+            if (v[0] != 1 || v[1] != 0 || v[5] != (uint32_t)(addr + o - g_base)) continue;
+            for (uintptr_t td : tds) if (v[3] == (uint32_t)(td - g_base)) { if (std::find(cols.begin(), cols.end(), addr + o) == cols.end()) cols.push_back(addr + o); }
+        }
+    });
+    if (cols.empty()) return vts;
+    ForImage(regs, -1, [&](const uint8_t* b, size_t len, uintptr_t addr) {   // the pointer to the locator stands in front of the vtable
+        for (size_t o = (8 - (addr & 7)) & 7; o + 8 <= len; o += 8) {
+            uint64_t v; memcpy(&v, b + o, 8);
+            for (uintptr_t c : cols) if (v == (uint64_t)c) { const uintptr_t vt = addr + o + 8; if (std::find(vts.begin(), vts.end(), vt) == vts.end()) vts.push_back(vt); }
+        }
+    });
+    return vts;
+}
+std::string Hex(uintptr_t a, size_t n) {
+    uint8_t b[64]; SIZE_T got = 0; std::string s; if (n > sizeof(b)) n = sizeof(b);
+    if (!ReadProcessMemory(GetCurrentProcess(), (void*)a, b, n, &got)) return "unreadable";
+    char t[4]; for (size_t i = 0; i < (size_t)got; ++i) { snprintf(t, sizeof(t), "%02x ", b[i]); s += t; }
+    return s;
+}
+bool BytesAt(uintptr_t a, const uint8_t* sig, size_t n) { uint8_t b[32]; SIZE_T got = 0; return n <= sizeof(b) && ReadProcessMemory(GetCurrentProcess(), (void*)a, b, n, &got) && got == n && !memcmp(b, sig, n); }
+uintptr_t Nearest(const std::vector<uintptr_t>& v, uintptr_t to) { uintptr_t best = 0; for (uintptr_t a : v) if (!best || (a > to ? a - to : to - a) < (best > to ? best - to : to - best)) best = a; return best; }
 } // namespace
 
+std::atomic<int> g_cameraHooks{0};   // 3 = both camera functions found and hooked (1 SetTransform, 2 BuildProjection); 0 before the search
+int CameraHooksState() { return g_cameraHooks.load(std::memory_order_relaxed); }
 void CameraInstallLate() {
     static bool done = false;
     if (done) return;
     done = true;
     g_base = (uintptr_t)GetModuleHandleW(nullptr);
-    if (CheckSig(kSetTransform, kSigSetTransform, "PerspectiveCamera::SetTransform"))
-        Hook((void*)(g_base + kSetTransform), (void*)hk_SetTransform, (void**)&o_SetTransform, "PerspectiveCamera::SetTransform");
-    if (CheckSig(kBuildProj, kSigBuildProj, "PerspectiveCamera::BuildProjection"))
-        Hook((void*)(g_base + kBuildProj), (void*)hk_BuildProj, (void**)&o_BuildProj, "PerspectiveCamera::BuildProjection");
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&fq);
+    const std::vector<Reg> regs = ImageRegions();
+    size_t codeBytes = 0, dataBytes = 0; for (const Reg& r : regs) (r.exec ? codeBytes : dataBytes) += r.n;
+
+    // SetTransform: by class
+    uintptr_t setT = 0; const char* how = "";
+    const std::vector<uintptr_t> vts = RttiVtables(regs, ".?AVPerspectiveCamera@Messiah@@");
+    for (uintptr_t vt : vts) {
+        uintptr_t fn = 0; SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(vt + 8 * 8), &fn, 8, &got) || !InCode(regs, fn)) continue;
+        if (BytesAt(fn, kSigSetTransform, 16)) { setT = fn; how = "virtual function 8 of Messiah::PerspectiveCamera, known first bytes"; break; }
+        LOGW("camera: Messiah::PerspectiveCamera vtable %p (rva %llx): function 8 at rva %llx starts with other bytes than known: %s", (void*)vt, (unsigned long long)(vt - g_base), (unsigned long long)(fn - g_base), Hex(fn, 32).c_str());
+    }
+    const std::vector<uintptr_t> sigT = FindCode(regs, kSigSetTransform, nullptr, 16);
+    if (!setT && sigT.size() == 1) { setT = sigT[0]; how = "its first bytes (one place in the code)"; }
+    if (!setT) {   // (the vtable's function with other bytes: taken only if it still starts like a function that reads 32 bytes from its second argument)
+        for (uintptr_t vt : vts) {
+            uintptr_t fn = 0; SIZE_T got = 0; uint8_t b[32];
+            if (!ReadProcessMemory(GetCurrentProcess(), (void*)(vt + 8 * 8), &fn, 8, &got) || !InCode(regs, fn) || !ReadProcessMemory(GetCurrentProcess(), (void*)fn, b, 32, &got)) continue;
+            bool loads = false; for (int i = 0; i + 4 <= 32; ++i) if (b[i] == 0xc5 && b[i + 1] == 0xfc && b[i + 2] == 0x10 && b[i + 3] == 0x02) loads = true;   // vmovups ymm0, [rdx]
+            if (loads) { setT = fn; how = "virtual function 8 of Messiah::PerspectiveCamera (first bytes changed, still reads the matrix from its second argument)"; break; }
+        }
+    }
+    // BuildProjection: by its first bytes, the place closest to SetTransform
+    uintptr_t proj = 0; const char* howP = "";
+    std::vector<uintptr_t> sigP = FindCode(regs, kSigBuildProj, nullptr, 16);
+    if (sigP.size() == 1) { proj = sigP[0]; howP = "its first bytes (one place in the code)"; }
+    else if (sigP.size() > 1 && setT) { const uintptr_t n = Nearest(sigP, setT); if ((n > setT ? n - setT : setT - n) < 0x20000) { proj = n; howP = "its first bytes (several places, the one next to SetTransform)"; } }
+    if (!proj && setT) {   // (other stack size after a rebuild: the same instructions with any size, next to SetTransform only)
+        static const uint8_t mask[16] = { 1,1,1,1,1,1,1,0,0,1,1,1,1,1,1,1 };
+        std::vector<uintptr_t> loose = FindCode(regs, kSigBuildProj, mask, 16), nearBy;
+        for (uintptr_t a : loose) if ((a > setT ? a - setT : setT - a) < 0x8000) nearBy.push_back(a);
+        if (nearBy.size() == 1) { proj = nearBy[0]; howP = "its first instructions with another stack size (one place next to SetTransform)"; }
+        else LOGW("camera: BuildProjection: %zu places with the known first bytes, %zu with another stack size (%zu next to SetTransform)", sigP.size(), loose.size(), nearBy.size());
+    }
+    QueryPerformanceCounter(&t1);
+    LOGI("camera: searched the game's code (%zu MB code, %zu MB data in %zu regions) in %.0f ms | class vtables found %zu, places with SetTransform's first bytes %zu, with BuildProjection's %zu",
+         codeBytes >> 20, dataBytes >> 20, regs.size(), (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart, vts.size(), sigT.size(), sigP.size());
+    int state = 0;
+    if (setT) { LOGI("camera: PerspectiveCamera::SetTransform at rva %llx, found by %s | %s", (unsigned long long)(setT - g_base), how, Hex(setT, 48).c_str());
+                if (Hook((void*)setT, (void*)hk_SetTransform, (void**)&o_SetTransform, "PerspectiveCamera::SetTransform")) state |= 1; }
+    else LOGE("camera: PerspectiveCamera::SetTransform NOT FOUND in this build of the game (or the exe is still packed) - no head tracking, no stereo. The mod needs an update.");
+    if (proj) { LOGI("camera: PerspectiveCamera::BuildProjection at rva %llx (SetTransform %+lld), found by %s | %s", (unsigned long long)(proj - g_base), setT ? (long long)(proj - setT) : 0LL, howP, Hex(proj, 48).c_str());
+                if (Hook((void*)proj, (void*)hk_BuildProj, (void**)&o_BuildProj, "PerspectiveCamera::BuildProjection")) state |= 2; }
+    else LOGE("camera: PerspectiveCamera::BuildProjection NOT FOUND in this build of the game (or the exe is still packed) - the headset's field of view is not applied. The mod needs an update.");
+    g_cameraHooks.store(state ? state : -1, std::memory_order_relaxed);
 }
 
 uintptr_t MainCamera() { return g_mainT; }

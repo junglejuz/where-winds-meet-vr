@@ -17,7 +17,7 @@
 #include "mod_paths.h"
 #include "wwm_dump.h"
 
-#define WWMVR_VERSION "0.10.50-dx12"
+#define WWMVR_VERSION "0.10.51-dx12"
 namespace so6vr { const char* g_modVersion = WWMVR_VERSION; }
 
 extern "C" void* g_fwd[];
@@ -62,7 +62,7 @@ void LogExeInfo() {
     if (h != INVALID_HANDLE_VALUE) { size = GetFileSize(h, nullptr); CloseHandle(h); }
     char p8[MAX_PATH * 3]; WideCharToMultiByte(CP_UTF8, 0, path, -1, p8, sizeof(p8), nullptr, nullptr);
     LOGI("exe: %s base=%p size=%lu", p8, GetModuleHandleW(nullptr), size);
-    if (size != kKnownExeSize) LOGW("wwm.exe size differs from the build this mod was made for (%lu)", kKnownExeSize);
+    if (size != kKnownExeSize) LOGI("wwm.exe is another build than the one this mod was developed on (%lu bytes): its camera functions are searched at run time, see the 'camera:' lines", kKnownExeSize);
     LOGI("cmd: %ls", GetCommandLineW());
 }
 
